@@ -42,6 +42,7 @@
     colorBase: 0,
     invert: 0,
     bgBrightness: 0,
+    palette: "", // comma-separated hex colors, bass to treble; empty = rainbow by frequency
     envelopeSteep: 1.0,
 
     minDb: -80,
@@ -75,6 +76,9 @@
     flowSmooth: 3,
   };
 
+  const baseCfg = { ...cfg };
+
+  // The two ways of drawing; built-in themes are looks built on top of them
   const THEMES = ["wavestation", "perlinstation"];
   let currentTheme = 0;
 
@@ -199,6 +203,15 @@
   }
 
   function hzToRGB(hz) { return nmToRGB(hzToNm(hz)); }
+
+  function bandColorAt(bandT, hz) {
+    if (!cfg.palette) return new THREE.Color(...hzToRGB(hz));
+    const stops = cfg.palette.split(",");
+    const pos = bandT * (stops.length - 1);
+    const i = Math.min(Math.floor(pos), Math.max(0, stops.length - 2));
+    const from = new THREE.Color(stops[i]);
+    return stops.length > 1 ? from.lerp(new THREE.Color(stops[i + 1]), pos - i) : from;
+  }
 
   /* ===== Visualizer ===== */
 
@@ -477,13 +490,6 @@
       this.perlinData = [];
     }
 
-    switchTheme() {
-      currentTheme = (currentTheme + 1) % THEMES.length;
-      this._clearScene();
-      this._buildScene();
-      return THEMES[currentTheme];
-    }
-
     rebuildCurrentTheme() {
       this._clearScene();
 
@@ -527,8 +533,7 @@
       for (let b = 0; b < bands; b++) {
         const bandT = bands > 1 ? b / (bands - 1) : 0.5;
         const hz = cfg.freqLo * Math.pow(cfg.freqHi / cfg.freqLo, bandT);
-        const [cr, cg, cb] = hzToRGB(hz);
-        const bandColor = new THREE.Color(cr, cg, cb);
+        const bandColor = bandColorAt(bandT, hz);
         const zSpan = cfg.chartSize * cfg.lineSpacing;
         const z = -zSpan / 2 + bandT * zSpan;
 
@@ -658,8 +663,7 @@
       for (let b = 0; b < bands; b++) {
         const bandT = bands > 1 ? b / (bands - 1) : 0.5;
         const hz = cfg.freqLo * Math.pow(cfg.freqHi / cfg.freqLo, bandT);
-        const [cr, cg, cb] = hzToRGB(hz);
-        const bandColor = new THREE.Color(cr, cg, cb);
+        const bandColor = bandColorAt(bandT, hz);
 
         for (let l = 0; l < cfg.flowPerBand; l++) {
           const steps = cfg.flowSteps;
@@ -1129,78 +1133,183 @@
     });
   });
 
-  /* ===== Theme defaults ===== */
+  /* ===== Built-in themes ===== */
 
-  const themeDefaults = {
-    wavestation: {
-      orbitRadius: 20, orbitHeight: 5, orbitSpeed: 0.15, fov: 50,
-      cameraAuto: 0, cameraHoldTime: 15, cameraLerpRate: 0.008, cameraLock: 0, cameraAngle: 0,
-      bands: 24, peakHeight: 2.0, chartSize: 16, histW: 250,
-      smoothPasses: 12, fftSmooth: 0.95,
-      decay: 0.10, avgRate: 0.003, peakDecay: 0.0005, floorFactor: 0.99,
-      lineSpacing: 1.0, lineOpacity: 1.0, fillOpacity: 0.10,
-      colorMix: 0, colorDecay: 0.03, colorBase: 0,
-      bgBrightness: 0,
-      waveFlowStrength: 0, waveFlowFreq: 0.15, waveFlowSpeed: 0.1,
-      audioDelay: 0.10, minDb: -80, maxDb: 0,
+  // Settings left out fall back to the defaults at the top of this file
+  const BUILT_IN_THEMES = [
+    {
+      name: "WaveStation", mode: "wavestation",
+      settings: {
+        orbitRadius: 20, orbitHeight: 5, orbitSpeed: 0.15, fov: 50,
+        cameraAuto: 0, cameraHoldTime: 15, cameraLerpRate: 0.008, cameraLock: 0, cameraAngle: 0,
+        bands: 24, peakHeight: 2.0, chartSize: 16, histW: 250,
+        smoothPasses: 12, fftSmooth: 0.95,
+        decay: 0.10, avgRate: 0.003, peakDecay: 0.0005, floorFactor: 0.99,
+        lineSpacing: 1.0, lineOpacity: 1.0, fillOpacity: 0.10,
+        colorMix: 0, colorDecay: 0.03, colorBase: 0,
+        bgBrightness: 0,
+        waveFlowStrength: 0, waveFlowFreq: 0.15, waveFlowSpeed: 0.1,
+        audioDelay: 0.10, minDb: -80, maxDb: 0,
+      },
     },
-    perlinstation: {
-      orbitRadius: 25, orbitHeight: 16, orbitSpeed: 0.10, fov: 50,
-      cameraAuto: 0, cameraHoldTime: 15, cameraLerpRate: 0.008, cameraLock: 0, cameraAngle: 0,
-      bands: 48, peakHeight: 3, chartSize: 16, histW: 200,
-      smoothPasses: 20, fftSmooth: 0.75,
-      decay: 0.60, avgRate: 0.05, peakDecay: 0.0005, floorFactor: 0.90,
-      lineSpacing: 1.0, lineOpacity: 0.20, fillOpacity: 0.15,
-      colorMix: 0.70, colorDecay: 0.20, colorBase: 0,
-      bgBrightness: 0, envelopeSteep: 1.0,
-      audioDelay: 0.10, minDb: -80, maxDb: 0,
-      flowPerBand: 20, flowSteps: 30, flowNoiseFreq: 0.03, flowNoiseSpeed: 0.10,
-      flowOctaves: 2, flowEdgeFade: 0.20, flowStartDrift: 0.8,
-      flowStepSizeLo: 0.02, flowStepSizeHi: 0.03, flowStepSizeReact: 0.50,
-      flowStagger: 0.10, flowHistWindow: 0.10, flowHistFade: 0.30, flowHistBlend: 0.10, flowBandSpread: 0, flowSmooth: 3,
+    {
+      name: "PerlinStation", mode: "perlinstation",
+      settings: {
+        orbitRadius: 25, orbitHeight: 16, orbitSpeed: 0.10, fov: 50,
+        cameraAuto: 0, cameraHoldTime: 15, cameraLerpRate: 0.008, cameraLock: 0, cameraAngle: 0,
+        bands: 48, peakHeight: 3, chartSize: 16, histW: 200,
+        smoothPasses: 20, fftSmooth: 0.75,
+        decay: 0.60, avgRate: 0.05, peakDecay: 0.0005, floorFactor: 0.90,
+        lineSpacing: 1.0, lineOpacity: 0.20, fillOpacity: 0.15,
+        colorMix: 0.70, colorDecay: 0.20, colorBase: 0,
+        bgBrightness: 0, envelopeSteep: 1.0,
+        audioDelay: 0.10, minDb: -80, maxDb: 0,
+        flowPerBand: 20, flowSteps: 30, flowNoiseFreq: 0.03, flowNoiseSpeed: 0.10,
+        flowOctaves: 2, flowEdgeFade: 0.20, flowStartDrift: 0.8,
+        flowStepSizeLo: 0.02, flowStepSizeHi: 0.03, flowStepSizeReact: 0.50,
+        flowStagger: 0.10, flowHistWindow: 0.10, flowHistFade: 0.30, flowHistBlend: 0.10, flowBandSpread: 0, flowSmooth: 3,
+      },
     },
+    {
+      name: "Pulsar", mode: "wavestation", // stacked white lines, seen head-on
+      settings: {
+        palette: "#ffffff",
+        cameraLock: 1, cameraAngle: 0, orbitRadius: 21, orbitHeight: 13, fov: 42,
+        bands: 40, peakHeight: 2.75, smoothPasses: 6, fillOpacity: 0.03,
+      },
+    },
+    {
+      name: "Ocean", mode: "wavestation",
+      settings: {
+        palette: "#0a4d8c,#00a6c7,#a5fff0",
+        orbitHeight: 7, orbitSpeed: 0.06, peakHeight: 2.5, smoothPasses: 18,
+        decay: 0.6, fillOpacity: 0.16,
+        waveFlowStrength: 1.2, waveFlowFreq: 0.12, waveFlowSpeed: 0.15,
+      },
+    },
+    {
+      name: "Ember", mode: "wavestation",
+      settings: {
+        palette: "#b3001b,#ff4d00,#ffd166",
+        orbitRadius: 20, orbitHeight: 5, orbitSpeed: 0.1, peakHeight: 3.5,
+        bands: 28, smoothPasses: 5, fillOpacity: 0.12,
+        waveFlowStrength: 0.35, waveFlowFreq: 0.3, waveFlowSpeed: 0.3,
+      },
+    },
+    {
+      name: "Synthwave", mode: "wavestation",
+      settings: {
+        palette: "#ff2a6d,#b14cff,#05d9e8",
+        orbitRadius: 18, orbitHeight: 3, orbitSpeed: 0.12, fov: 60,
+        bands: 20, peakHeight: 3, smoothPasses: 3, lineSpacing: 1.3, fillOpacity: 0.18,
+      },
+    },
+    {
+      name: "Aurora", mode: "perlinstation",
+      settings: {
+        palette: "#00ff9c,#00b3ff,#b14cff",
+        orbitRadius: 22, orbitHeight: 8, orbitSpeed: 0.05,
+        bands: 24, peakHeight: 5, histW: 200, smoothPasses: 20,
+        fftSmooth: 0.85, decay: 0.8, avgRate: 0.02, floorFactor: 0.9,
+        lineOpacity: 0.45, fillOpacity: 0.16,
+        flowPerBand: 10, flowSteps: 28, flowNoiseFreq: 0.05, flowNoiseSpeed: 0.05,
+        flowEdgeFade: 0.3, flowStepSizeLo: 0.17, flowStepSizeHi: 0.22, flowStepSizeReact: 0.25,
+      },
+    },
+    {
+      name: "Paper", mode: "wavestation", // ink on white, via the negative filter
+      settings: {
+        palette: "#ffffff", invert: 1,
+        orbitHeight: 9, orbitSpeed: 0.05, bands: 32, peakHeight: 2.5,
+        smoothPasses: 8, lineOpacity: 0.8, fillOpacity: 0.04,
+      },
+    },
+  ];
+  let activeTheme = 0; // index into BUILT_IN_THEMES, or -1 while a saved preset is loaded
+
+  function formatSetting(key, v) {
+    if (key === "audioDelay") return Math.round(v * 1000) + "ms";
+    if (key === "cameraAngle") return Math.round(v) + "\u00b0";
+    if (key === "cameraHoldTime") return Math.round(v) + "s";
+    return v % 1 === 0 ? v : v.toFixed(v < 0.01 ? 4 : v < 1 ? 2 : 1);
+  }
+
+  const checkboxes = {
+    "s-color-base": "colorBase",
+    "s-invert": "invert",
+    "s-camera-auto": "cameraAuto",
+    "s-camera-lock": "cameraLock",
   };
 
-  function applyThemeDefaults(themeName) {
-    const defs = themeDefaults[themeName];
-    if (!defs) return;
-    Object.assign(cfg, defs);
-
+  function syncControls() {
     Object.entries(sliders).forEach(([id, { key }]) => {
       const slider = document.getElementById(id);
       const valEl = document.getElementById("sv-" + id.slice(2));
-      if (!slider || !(key in defs)) return;
-      slider.value = defs[key];
-      if (valEl) {
-        const v = defs[key];
-        if (key === "audioDelay") valEl.textContent = Math.round(v * 1000) + "ms";
-        else if (key === "cameraAngle") valEl.textContent = Math.round(v) + "\u00b0";
-        else if (key === "cameraHoldTime") valEl.textContent = Math.round(v) + "s";
-        else valEl.textContent = v % 1 === 0 ? v : v.toFixed(v < 0.01 ? 4 : v < 1 ? 2 : 1);
-      }
+      if (!slider) return;
+      slider.value = cfg[key];
+      if (valEl) valEl.textContent = formatSetting(key, cfg[key]);
     });
-
-    const cbEl = document.getElementById("s-color-base");
-    if (cbEl && "colorBase" in defs) cbEl.checked = defs.colorBase > 0.5;
-    const invEl = document.getElementById("s-invert");
-    if (invEl && "invert" in defs) invEl.checked = defs.invert > 0.5;
-    const caEl = document.getElementById("s-camera-auto");
-    if (caEl && "cameraAuto" in defs) caEl.checked = defs.cameraAuto > 0.5;
-    const clEl = document.getElementById("s-camera-lock");
-    if (clEl && "cameraLock" in defs) clEl.checked = defs.cameraLock > 0.5;
+    Object.entries(checkboxes).forEach(([id, key]) => {
+      const el = document.getElementById(id);
+      if (el) el.checked = cfg[key] > 0.5;
+    });
     updateCamUI();
   }
 
+  // Start from the defaults so nothing leaks in from the previous look
+  function applyLook(mode, settings) {
+    currentTheme = Math.max(0, THEMES.indexOf(mode));
+    Object.assign(cfg, baseCfg, settings);
+    syncControls();
+    updateThemeSettings();
+    viz.rebuildCurrentTheme();
+  }
+
   const themeBtn = document.getElementById("theme-btn");
-  if (themeBtn) {
-    themeBtn.addEventListener("click", () => {
-      const name = viz.switchTheme();
-      themeBtn.title = name === "wavestation" ? "Theme: WaveStation" : "Theme: PerlinStation";
-      applyThemeDefaults(name);
-      updateThemeSettings();
-      viz.rebuildCurrentTheme();
+  const themeList = document.getElementById("theme-list");
+  const themeToast = document.getElementById("theme-toast");
+  let toastTimer = null;
+
+  function markActiveTheme() {
+    if (themeBtn) {
+      themeBtn.title = activeTheme < 0 ? "Switch Theme" : "Theme: " + BUILT_IN_THEMES[activeTheme].name;
+    }
+    if (!themeList) return;
+    [...themeList.children].forEach((chip, i) => {
+      chip.classList.toggle("active", i === activeTheme);
+      chip.setAttribute("aria-pressed", String(i === activeTheme));
     });
   }
+
+  function applyTheme(index) {
+    const theme = BUILT_IN_THEMES[index];
+    activeTheme = index;
+    applyLook(theme.mode, theme.settings);
+    markActiveTheme();
+  }
+
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      applyTheme((activeTheme + 1) % BUILT_IN_THEMES.length);
+      if (!themeToast) return;
+      themeToast.textContent = BUILT_IN_THEMES[activeTheme].name;
+      themeToast.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => themeToast.classList.remove("show"), 1500);
+    });
+  }
+
+  if (themeList) {
+    BUILT_IN_THEMES.forEach((theme, i) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "theme-chip";
+      chip.textContent = theme.name;
+      chip.addEventListener("click", () => applyTheme(i));
+      themeList.appendChild(chip);
+    });
+  }
+  markActiveTheme();
 
   /* ===== Preset system ===== */
 
@@ -1226,45 +1335,10 @@
     const snap = presets[name];
     if (!snap) return;
 
-    if (snap._theme && snap._theme !== THEMES[currentTheme]) {
-      const idx = THEMES.indexOf(snap._theme);
-      if (idx >= 0) {
-        currentTheme = idx;
-        if (themeBtn) themeBtn.title = snap._theme === "wavestation" ? "Theme: WaveStation" : "Theme: PerlinStation";
-        updateThemeSettings();
-      }
-    }
-
-    Object.keys(snap).forEach(k => {
-      if (k === "_theme") return;
-      cfg[k] = snap[k];
-    });
-
-    Object.entries(sliders).forEach(([id, { key }]) => {
-      const slider = document.getElementById(id);
-      const valEl = document.getElementById("sv-" + id.slice(2));
-      if (!slider || !(key in snap)) return;
-      slider.value = snap[key];
-      if (valEl) {
-        const v = snap[key];
-        if (key === "audioDelay") valEl.textContent = Math.round(v * 1000) + "ms";
-        else if (key === "cameraAngle") valEl.textContent = Math.round(v) + "\u00b0";
-        else if (key === "cameraHoldTime") valEl.textContent = Math.round(v) + "s";
-        else valEl.textContent = v % 1 === 0 ? v : v.toFixed(v < 0.01 ? 4 : v < 1 ? 2 : 1);
-      }
-    });
-
-    const colorBaseEl = document.getElementById("s-color-base");
-    if (colorBaseEl) colorBaseEl.checked = snap.colorBase > 0.5;
-    const invertEl = document.getElementById("s-invert");
-    if (invertEl) invertEl.checked = (snap.invert || 0) > 0.5;
-    const caEl = document.getElementById("s-camera-auto");
-    if (caEl) caEl.checked = (snap.cameraAuto || 0) > 0.5;
-    const clEl = document.getElementById("s-camera-lock");
-    if (clEl) clEl.checked = (snap.cameraLock || 0) > 0.5;
-    updateCamUI();
-
-    viz.rebuildCurrentTheme();
+    const { _theme, ...settings } = snap;
+    activeTheme = -1;
+    applyLook(_theme || THEMES[currentTheme], settings);
+    markActiveTheme();
   }
 
   function deletePreset(name) {
