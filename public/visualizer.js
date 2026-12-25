@@ -213,6 +213,20 @@
     return stops.length > 1 ? from.lerp(new THREE.Color(stops[i + 1]), pos - i) : from;
   }
 
+  // An analyser rejects min >= max, even briefly while changing both, so keep
+  // them apart and pick the order that stays valid.
+  function setDbRange(node, min, max) {
+    if (min >= max) min = max - 1;
+    if (node.minDecibels === min && node.maxDecibels === max) return;
+    if (min < node.maxDecibels) {
+      node.minDecibels = min;
+      node.maxDecibels = max;
+    } else {
+      node.maxDecibels = max;
+      node.minDecibels = min;
+    }
+  }
+
   /* ===== Visualizer ===== */
 
   const _white = new THREE.Color(1, 1, 1);
@@ -230,13 +244,13 @@
       this.scene = new THREE.Scene();
 
       this.audioCtx = null;
-      this.analyser = null;
+      this.analyser = null; // whichever source is on screen: radio or capture
+      this.radioAnalyser = null;
       this.rawData = null;
       this.sampleRate = 44100;
       this.binCount = cfg.fftSize / 2;
       this.smoothed = new Float32Array(this.binCount);
-      this.connected = false;
-      this.isPlaying = false;
+      this.isPlaying = false; // the radio, not a capture
 
       this.bandAvg = new Float32Array(cfg.bands).fill(0.15);
       this.bandPeak = new Float32Array(cfg.bands).fill(0.3);
@@ -300,26 +314,40 @@
     /* ---- audio ---- */
 
     connectAudio(el) {
-      if (this.connected) return;
+      if (this.radioAnalyser) {
+        // Starting a capture quiets the radio; playing a station brings it back
+        this.radioAnalyser.connect(this.delayNode);
+        return;
+      }
       try {
-        this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (!this.audioCtx)
+          this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         this._buildBandMap(this.audioCtx.sampleRate);
         const src = this.audioCtx.createMediaElementSource(el);
-        this.analyser = this.audioCtx.createAnalyser();
-        this.analyser.fftSize = cfg.fftSize;
-        this.analyser.minDecibels = cfg.minDb;
-        this.analyser.maxDecibels = cfg.maxDb;
-        this.analyser.smoothingTimeConstant = cfg.fftSmooth;
-        src.connect(this.analyser);
+        const analyser = this.audioCtx.createAnalyser();
+        analyser.fftSize = cfg.fftSize;
+        setDbRange(analyser, cfg.minDb, cfg.maxDb);
+        analyser.smoothingTimeConstant = cfg.fftSmooth;
+        src.connect(analyser);
         this.delayNode = this.audioCtx.createDelay(1.0);
         this.delayNode.delayTime.value = cfg.audioDelay;
-        this.analyser.connect(this.delayNode);
-        this.delayNode.connect(this.audioCtx.destination);
-        this.rawData = new Uint8Array(this.analyser.frequencyBinCount);
-        this.connected = true;
+        analyser.connect(this.delayNode);
+        const output = this.audioCtx.createGain();
+        output.gain.value = el.volume;
+        this.delayNode.connect(output);
+        output.connect(this.audioCtx.destination);
+        this.radioAnalyser = analyser;
+        if (!this._isCapture) this._showAnalyser(analyser);
+        window.__wsOutput = output;
+        window.__wsApplyVolume();
       } catch (e) {
         console.warn("Visualizer: connect failed", e);
       }
+    }
+
+    _showAnalyser(analyser) {
+      this.analyser = analyser;
+      this.rawData = analyser ? new Uint8Array(analyser.frequencyBinCount) : null;
     }
 
     resumeCtx() {
@@ -333,14 +361,13 @@
           this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         this._buildBandMap(this.audioCtx.sampleRate);
 
-        if (this.analyser && this.delayNode) {
-          try { this.analyser.disconnect(this.delayNode); } catch {}
+        if (this.radioAnalyser) {
+          try { this.radioAnalyser.disconnect(this.delayNode); } catch {}
         }
 
         this._captureAnalyser = this.audioCtx.createAnalyser();
         this._captureAnalyser.fftSize = cfg.fftSize;
-        this._captureAnalyser.minDecibels = Math.min(cfg.minDb, -90);
-        this._captureAnalyser.maxDecibels = cfg.maxDb;
+        setDbRange(this._captureAnalyser, Math.min(cfg.minDb, -90), cfg.maxDb);
         this._captureAnalyser.smoothingTimeConstant = cfg.fftSmooth;
 
         const gain = this.audioCtx.createGain();
@@ -351,12 +378,8 @@
         gain.connect(this._captureAnalyser);
         this._captureGain = gain;
 
-        this._prevAnalyser = this.analyser;
-        this.analyser = this._captureAnalyser;
-        this.rawData = new Uint8Array(this.analyser.frequencyBinCount);
+        this._showAnalyser(this._captureAnalyser);
         this._captureStream = stream;
-        this.connected = true;
-        this.isPlaying = true;
         this._isCapture = true;
         this.resumeCtx();
 
@@ -385,30 +408,19 @@
         this._captureStream = null;
       }
 
-      if (this._prevAnalyser) {
-        this.analyser = this._prevAnalyser;
-        this.rawData = new Uint8Array(this.analyser.frequencyBinCount);
-        this._prevAnalyser = null;
-        if (this.delayNode) {
-          try { this.analyser.connect(this.delayNode); } catch {}
-        }
-      }
-
       this._isCapture = false;
-      this.isPlaying = false;
+      this._showAnalyser(this.radioAnalyser);
+      if (this.radioAnalyser) this.radioAnalyser.connect(this.delayNode);
     }
 
     /* ---- frequency ---- */
 
     _freq() {
-      if (this.connected && this.analyser && this.isPlaying) {
+      if (this.analyser && (this._isCapture || this.isPlaying)) {
         if (this.analyser.smoothingTimeConstant !== cfg.fftSmooth)
           this.analyser.smoothingTimeConstant = cfg.fftSmooth;
         if (!this._isCapture) {
-          if (this.analyser.minDecibels !== cfg.minDb)
-            this.analyser.minDecibels = cfg.minDb;
-          if (this.analyser.maxDecibels !== cfg.maxDb)
-            this.analyser.maxDecibels = cfg.maxDb;
+          setDbRange(this.analyser, cfg.minDb, cfg.maxDb);
           if (this.delayNode && this.delayNode.delayTime.value !== cfg.audioDelay)
             this.delayNode.delayTime.value = cfg.audioDelay;
         }
