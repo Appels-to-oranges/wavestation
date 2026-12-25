@@ -82,25 +82,35 @@
   }
 
   /* ---------- Volume ---------- */
+  // Volume is applied after the visualizer reads the audio, so turning the sound
+  // down doesn't flatten the visuals. Until that's wired up, use the element.
+  function applyVolume() {
+    const level = isMuted() ? 0 : parseInt(npVolume.value, 10) / 100;
+    const output = window.__wsOutput;
+    if (output) {
+      output.gain.setTargetAtTime(level, output.context.currentTime, 0.015);
+      audio.volume = 1;
+    } else {
+      audio.volume = level;
+    }
+  }
+  window.__wsApplyVolume = applyVolume;
+
   function initVolume() {
     const saved = parseInt(localStorage.getItem(VOL_KEY), 10);
-    const vol = isNaN(saved) ? 80 : Math.max(0, Math.min(100, saved));
-    const muted = localStorage.getItem(MUTE_KEY) === "1";
-
-    npVolume.value = vol;
-    audio.volume = muted ? 0 : vol / 100;
-    updateMuteIcon(muted);
+    npVolume.value = isNaN(saved) ? 80 : Math.max(0, Math.min(100, saved));
+    applyVolume();
+    updateMuteIcon(isMuted());
 
     npVolume.addEventListener("input", () => {
-      const v = parseInt(npVolume.value, 10);
-      audio.volume = isMuted() ? 0 : v / 100;
-      localStorage.setItem(VOL_KEY, v);
+      applyVolume();
+      localStorage.setItem(VOL_KEY, npVolume.value);
     });
 
     npMute.addEventListener("click", () => {
       const next = !isMuted();
       localStorage.setItem(MUTE_KEY, next ? "1" : "");
-      audio.volume = next ? 0 : parseInt(npVolume.value, 10) / 100;
+      applyVolume();
       updateMuteIcon(next);
     });
   }
@@ -371,10 +381,12 @@
 
   /* ---------- Search / Browse ---------- */
   let abortCtrl = null;
+  const SEARCH_TIMEOUT = 10000;
 
   function searchStations(query, tag) {
     if (abortCtrl) abortCtrl.abort();
-    abortCtrl = new AbortController();
+    const ctrl = new AbortController();
+    abortCtrl = ctrl;
 
     resultsList.innerHTML = "";
     resultsEmpty.innerHTML = "";
@@ -390,12 +402,16 @@
     if (query) params.set("name", query);
     if (tag) params.set("tag", tag);
 
-    const timeout = setTimeout(() => abortCtrl.abort(), 10000);
+    const timeout = setTimeout(() => ctrl.abort(), SEARCH_TIMEOUT);
 
-    fetch(`${RADIO_API}?${params}`, { signal: abortCtrl.signal })
-      .then((r) => r.json())
+    fetch(`${RADIO_API}?${params}`, { signal: ctrl.signal })
+      .then((r) => {
+        if (!r.ok) throw new Error("Search returned " + r.status);
+        return r.json();
+      })
       .then((stations) => {
         clearTimeout(timeout);
+        if (ctrl !== abortCtrl) return;
         const valid = (stations || []).filter((st) => {
           const u = st.url_resolved || st.url;
           return u && (u.startsWith("https") || u.startsWith("http"));
@@ -404,7 +420,9 @@
       })
       .catch((err) => {
         clearTimeout(timeout);
-        if (err.name === "AbortError") return;
+        // A newer search replaced this one; otherwise it failed or timed out
+        if (ctrl !== abortCtrl) return;
+        console.warn("Search failed:", err);
         resultsList.innerHTML = "";
         resultsEmpty.innerHTML = "<p>Search failed — try again</p>";
         resultsEmpty.style.display = "";
@@ -546,15 +564,9 @@
     resultsPanel.classList.remove("hidden");
     favoritesPanel.classList.add("hidden");
 
-    const genre = pill.dataset.genre;
-    if (genre) {
-      searchInput.value = "";
-      searchStations("", genre);
-    } else {
-      resultsList.innerHTML = "";
-      resultsEmpty.innerHTML = "<p>Search for a station or pick a genre above</p>";
-      resultsEmpty.style.display = "";
-    }
+    // "All" has no genre, which lists the most popular stations
+    searchInput.value = "";
+    searchStations("", pill.dataset.genre);
   });
 
   /* ---------- Search submit ---------- */
@@ -581,4 +593,5 @@
   loadFavorites();
   renderFavorites();
   initVolume();
+  searchStations("", "");
 })();
