@@ -26,6 +26,7 @@
   // Now playing
   const npBar = document.getElementById("now-playing-bar");
   const npFavicon = document.getElementById("np-favicon");
+  const npInfo = document.querySelector(".np-info");
   const npName = document.getElementById("np-name");
   const npMeta = document.getElementById("np-meta");
   const npStopBtn = document.getElementById("np-stop-btn");
@@ -62,6 +63,7 @@
         favicon: station.favicon || "",
         country: station.country || "",
         tags: station.tags || "",
+        hls: Boolean(station.hls),
       });
     }
     saveFavorites();
@@ -116,21 +118,31 @@
   let retryCount = 0;
   let retryTimer = null;
   const MAX_RETRIES = 4;
+  const MAX_FIRST_RETRIES = 2; // for a station that hasn't played yet
   const RETRY_DELAYS = [2000, 4000, 8000, 15000];
   let stallTimer = null;
   const STALL_TIMEOUT = 12000;
+  let stableTimer = null;
+  const STABLE_AFTER = 10000;
+  let playAttempt = 0;
+  let hasPlayed = false;
+  let connectionLost = false;
+
+  function stationMeta(station) {
+    return [station.country, station.tags].filter(Boolean).join(" · ");
+  }
 
   function playStation(station) {
     if (!station?.url) return;
     clearRetry();
     currentStation = station;
     retryCount = 0;
+    hasPlayed = false;
+    setConnectionLost(false);
     startStream(station);
 
     npName.textContent = station.name || "Unknown Station";
-    npMeta.textContent = [station.country, station.tags]
-      .filter(Boolean)
-      .join(" · ");
+    npMeta.textContent = stationMeta(station);
 
     if (station.favicon) {
       npFavicon.src = station.favicon;
@@ -146,26 +158,51 @@
     highlightPlaying();
   }
 
-  function startStream(station) {
-    audio.src = "/api/stream?url=" + encodeURIComponent(station.url);
-    audio.play().catch((e) => {
+  async function startStream(station) {
+    const attempt = ++playAttempt;
+    destroyHls();
+    resetStallTimer();
+    const src = "/api/stream?url=" + encodeURIComponent(station.url);
+
+    try {
+      if (isHls(station) && !prefersNativeHls()) {
+        // Silence the previous station while the HLS player loads
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+        const Hls = await loadHls();
+        if (attempt !== playAttempt) return;
+        attachHls(Hls, src);
+      } else {
+        audio.src = src;
+      }
+      await audio.play();
+    } catch (e) {
+      // Switching stations aborts the previous play(); that isn't a failure
+      if (attempt !== playAttempt || e.name === "AbortError") return;
       console.warn("Playback failed:", e);
       scheduleRetry();
-    });
-    resetStallTimer();
+    }
   }
 
+  // One failure can be reported several ways (error event, rejected play(),
+  // stall timer), so only the first report schedules a retry.
   function scheduleRetry() {
-    if (!currentStation || retryCount >= MAX_RETRIES) {
-      if (retryCount >= MAX_RETRIES) {
-        npMeta.textContent = "Connection lost — tap to retry";
-      }
+    if (!currentStation || retryTimer) return;
+    clearTimeout(stallTimer);
+    clearTimeout(stableTimer);
+
+    if (retryCount >= (hasPlayed ? MAX_RETRIES : MAX_FIRST_RETRIES)) {
+      playAttempt++;
+      destroyHls();
+      setConnectionLost(true);
       return;
     }
-    const delay = RETRY_DELAYS[Math.min(retryCount, RETRY_DELAYS.length - 1)];
+    const delay = RETRY_DELAYS[retryCount];
     retryCount++;
     npMeta.textContent = "Reconnecting...";
     retryTimer = setTimeout(() => {
+      retryTimer = null;
       if (currentStation) startStream(currentStation);
     }, delay);
   }
@@ -175,7 +212,39 @@
     retryTimer = null;
     clearTimeout(stallTimer);
     stallTimer = null;
+    clearTimeout(stableTimer);
+    stableTimer = null;
   }
+
+  function setConnectionLost(lost) {
+    connectionLost = lost;
+    npInfo.classList.toggle("can-retry", lost);
+    if (lost) {
+      npMeta.textContent = "Connection lost — tap to retry";
+      npInfo.setAttribute("role", "button");
+      npInfo.tabIndex = 0;
+    } else {
+      npInfo.removeAttribute("role");
+      npInfo.removeAttribute("tabindex");
+    }
+  }
+
+  function retryNow() {
+    if (!connectionLost || !currentStation) return;
+    clearRetry();
+    retryCount = 0;
+    setConnectionLost(false);
+    npMeta.textContent = "Reconnecting...";
+    startStream(currentStation);
+  }
+
+  npInfo.addEventListener("click", retryNow);
+  npInfo.addEventListener("keydown", (e) => {
+    if (connectionLost && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      retryNow();
+    }
+  });
 
   function resetStallTimer() {
     clearTimeout(stallTimer);
@@ -191,6 +260,11 @@
     if (currentStation) scheduleRetry();
   });
 
+  // Live radio has no end, so a clean finish means the station dropped us
+  audio.addEventListener("ended", () => {
+    if (currentStation) scheduleRetry();
+  });
+
   audio.addEventListener("stalled", () => {
     resetStallTimer();
   });
@@ -200,13 +274,15 @@
   });
 
   audio.addEventListener("playing", () => {
-    retryCount = 0;
-    clearTimeout(stallTimer);
-    if (currentStation) {
-      npMeta.textContent = [currentStation.country, currentStation.tags]
-        .filter(Boolean)
-        .join(" · ");
-    }
+    clearRetry();
+    if (!currentStation) return;
+    hasPlayed = true;
+    // Don't forgive earlier failures until the stream proves stable
+    stableTimer = setTimeout(() => {
+      retryCount = 0;
+    }, STABLE_AFTER);
+    setConnectionLost(false);
+    npMeta.textContent = stationMeta(currentStation);
   });
 
   audio.addEventListener("timeupdate", () => {
@@ -215,11 +291,73 @@
 
   function stopStation() {
     clearRetry();
+    playAttempt++;
+    currentStation = null;
+    destroyHls();
     audio.pause();
     audio.src = "";
-    currentStation = null;
+    setConnectionLost(false);
     npBar.classList.add("hidden");
     highlightPlaying();
+  }
+
+  /* ---------- HLS stations (.m3u8) ---------- */
+  const HLS_SRC = "https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js";
+  const HLS_INTEGRITY =
+    "sha384-OYXwUsBNRex9vwWB4Qxhv5BJQXmysScivKT6Q/AC3xiCOcczxtUcVMrTZ4DbM7M2";
+  let hlsLoading = null;
+  let hls = null;
+
+  function isHls(station) {
+    return Boolean(station.hls) || /\.m3u8(\?|$)/i.test(station.url);
+  }
+
+  // Safari plays HLS itself
+  function prefersNativeHls() {
+    return (
+      /^Apple/.test(navigator.vendor) &&
+      audio.canPlayType("application/vnd.apple.mpegurl") !== ""
+    );
+  }
+
+  // Only fetched the first time an HLS station is played
+  function loadHls() {
+    if (!hlsLoading) {
+      hlsLoading = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = HLS_SRC;
+        script.integrity = HLS_INTEGRITY;
+        script.crossOrigin = "anonymous";
+        script.onload = () => resolve(window.Hls);
+        script.onerror = () => {
+          hlsLoading = null;
+          script.remove();
+          reject(new Error("HLS player failed to load"));
+        };
+        document.head.appendChild(script);
+      });
+    }
+    return hlsLoading;
+  }
+
+  function attachHls(Hls, src) {
+    if (!Hls.isSupported()) throw new Error("HLS is not supported in this browser");
+    const instance = new Hls();
+    hls = instance;
+    instance.on(Hls.Events.ERROR, (_event, data) => {
+      if (!data.fatal || hls !== instance) return;
+      console.warn("HLS error:", data.details);
+      scheduleRetry();
+    });
+    instance.loadSource(src);
+    instance.attachMedia(audio);
+  }
+
+  function destroyHls() {
+    if (!hls) return;
+    const old = hls;
+    hls = null;
+    old.destroy();
   }
 
   function highlightPlaying() {
@@ -289,6 +427,7 @@
         favicon: st.favicon || "",
         country: st.country || "",
         tags: st.tags || "",
+        hls: st.hls === 1,
       });
       resultsList.appendChild(card);
     });

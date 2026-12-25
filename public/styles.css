@@ -417,6 +417,8 @@ body {
   flex-direction: column;
   min-width: 0;
 }
+.np-info.can-retry { cursor: pointer; }
+.np-info.can-retry .np-meta { color: var(--text); }
 .np-name {
   font-weight: 500;
   font-size: 0.82rem;
