@@ -5,9 +5,8 @@
 
   /* ===== Tunables (mutable at runtime) ===== */
   const cfg = {
-    bands: 24,
+    bands: 32,
     histW: 250,
-    fftSize: 2048,
     freqLo: 30,
     freqHi: 18000,
     nmRed: 780,
@@ -26,8 +25,8 @@
     cameraLock: 0,
     cameraAngle: 0,
 
-    smoothPasses: 12,
-    fftSmooth: 0.95,
+    smoothPasses: 20,
+    fftSmooth: 0.99,
     decay: 0.10,
     avgRate: 0.003,
     peakDecay: 0.0005,
@@ -44,6 +43,17 @@
     bgBrightness: 0,
     palette: "", // comma-separated hex colors, bass to treble; empty = rainbow by frequency
     envelopeSteep: 1.0,
+
+    // Set by themes, without a slider
+    shape: "plane",        // plane, ring or sphere
+    fillStyle: "curtain",  // curtain hangs from each line, sheet spans between them
+    colorBy: "band",       // band, or height to run the palette from quiet to loud
+    occlude: 0,            // 1 = nearer lines hide the ones behind
+    grid: 0,               // join the lines every this many samples; 0 = off
+    glow: 0,               // 1 = overlapping colors add up to brighter ones
+    edgeFade: 0.08,        // share of the history that tapers off at each end
+    pulse: 0,              // how much bass pushes the camera in
+    sun: 0,                // 1 = striped sun on the horizon
 
     minDb: -80,
     maxDb: 0,
@@ -77,6 +87,11 @@
   };
 
   const baseCfg = { ...cfg };
+
+  const FFT_SIZE = 4096;
+  const BIN_COUNT = FFT_SIZE / 2;
+  const STEPS_PER_SEC = 60; // rates in the settings are per step
+  const MAX_PIXELS = 2600000; // keeps large and high-density screens smooth
 
   // The two ways of drawing; built-in themes are looks built on top of them
   const THEMES = ["wavestation", "perlinstation"];
@@ -154,28 +169,53 @@
     return val / max;
   }
 
-  /* ===== Catmull-Rom interpolation ===== */
-  function catmullRom(src, outLen) {
-    const out = new Float32Array(outLen);
-    const n = src.length;
-    for (let i = 0; i < outLen; i++) {
-      const t = (i / (outLen - 1)) * (n - 1);
-      const idx = Math.floor(t);
-      const frac = t - idx;
-      const p0 = src[Math.max(0, idx - 1)];
-      const p1 = src[idx];
-      const p2 = src[Math.min(n - 1, idx + 1)];
-      const p3 = src[Math.min(n - 1, idx + 2)];
-      const t2 = frac * frac;
-      const t3 = t2 * frac;
-      out[i] = 0.5 * (
-        (2 * p1) +
-        (-p0 + p2) * frac +
-        (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
-        (-p0 + 3 * p1 - 3 * p2 + p3) * t3
-      );
+  /* ===== Helpers ===== */
+
+  // Repeated 1-2-1 averaging, which approaches a Gaussian blur. Works in place on
+  // `count` values, `stride` apart; the end values stay put.
+  function smoothPasses(arr, start, stride, count, passes) {
+    const end = start + (count - 1) * stride;
+    for (let p = 0; p < passes; p++) {
+      let prev = arr[start];
+      for (let i = start + stride; i < end; i += stride) {
+        const cur = arr[i];
+        arr[i] = cur * 0.5 + (prev + arr[i + stride]) * 0.25;
+        prev = cur;
+      }
     }
-    return out;
+  }
+
+  function dynamicAttribute(vertices) {
+    return new THREE.BufferAttribute(new Float32Array(vertices * 3), 3).setUsage(THREE.DynamicDrawUsage);
+  }
+
+  function makeGeometry(position, color, index) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", position);
+    if (color) geo.setAttribute("color", color);
+    geo.setIndex(index);
+    return geo;
+  }
+
+  // Stands behind the far edge, facing a camera locked at 90 degrees
+  function makeSun(half) {
+    const sun = new THREE.Mesh(
+      new THREE.CircleGeometry(half * 0.5, 64),
+      new THREE.ShaderMaterial({
+        side: THREE.DoubleSide,
+        vertexShader: `varying vec2 vUv;
+          void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+        fragmentShader: `varying vec2 vUv;
+          void main() {
+            float gap = (0.82 - vUv.y) * 0.75;
+            if (gap > 0.0 && fract(vUv.y * 14.0) < gap + 0.12) discard;
+            gl_FragColor = vec4(mix(vec3(1.0, 0.13, 0.48), vec3(1.0, 0.82, 0.3), vUv.y), 1.0);
+          }`,
+      })
+    );
+    sun.position.set(-half * 1.9, half * 0.3, 0);
+    sun.rotation.y = Math.PI / 2;
+    return sun;
   }
 
   /* ===== Hz → nm → RGB ===== */
@@ -204,40 +244,25 @@
 
   function hzToRGB(hz) { return nmToRGB(hzToNm(hz)); }
 
-  function bandColorAt(bandT, hz) {
-    if (!cfg.palette) return new THREE.Color(...hzToRGB(hz));
+  // t runs from 0 (bass, or quiet) to 1 (treble, or loud)
+  function bandColorAt(t) {
+    if (!cfg.palette) {
+      return new THREE.Color(...hzToRGB(cfg.freqLo * Math.pow(cfg.freqHi / cfg.freqLo, t)));
+    }
     const stops = cfg.palette.split(",");
-    const pos = bandT * (stops.length - 1);
+    const pos = t * (stops.length - 1);
     const i = Math.min(Math.floor(pos), Math.max(0, stops.length - 2));
     const from = new THREE.Color(stops[i]);
     return stops.length > 1 ? from.lerp(new THREE.Color(stops[i + 1]), pos - i) : from;
   }
 
-  // An analyser rejects min >= max, even briefly while changing both, so keep
-  // them apart and pick the order that stays valid.
-  function setDbRange(node, min, max) {
-    if (min >= max) min = max - 1;
-    if (node.minDecibels === min && node.maxDecibels === max) return;
-    if (min < node.maxDecibels) {
-      node.minDecibels = min;
-      node.maxDecibels = max;
-    } else {
-      node.maxDecibels = max;
-      node.minDecibels = min;
-    }
-  }
-
   /* ===== Visualizer ===== */
-
-  const _white = new THREE.Color(1, 1, 1);
-  const _black = new THREE.Color(0, 0, 0);
 
   class Visualizer {
     constructor(canvas) {
       this.canvas = canvas;
       this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
-      this.renderer.setClearColor(new THREE.Color(0, 0, 0), 1);
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      this.bgColor = new THREE.Color(0, 0, 0);
 
       this.aspect = 1;
       this.camera = new THREE.PerspectiveCamera(cfg.fov, 1, 0.1, 200);
@@ -248,24 +273,16 @@
       this.radioAnalyser = null;
       this.rawData = null;
       this.sampleRate = 44100;
-      this.binCount = cfg.fftSize / 2;
-      this.smoothed = new Float32Array(this.binCount);
+      this.magnitude = new Float32Array(BIN_COUNT); // latest spectrum
+      this.smoothed = new Float32Array(BIN_COUNT);  // the same, eased over time
+      this.levels = new Float32Array(BIN_COUNT);    // 0-1 between min and max dB
+      this.receiving = false;
       this.isPlaying = false; // the radio, not a capture
 
-      this.bandAvg = new Float32Array(cfg.bands).fill(0.15);
-      this.bandPeak = new Float32Array(cfg.bands).fill(0.3);
-      this.bandDisplay = new Float32Array(cfg.bands);
-      this.bandColorAmp = new Float32Array(cfg.bands);
-      this.bandBinMap = [];
-
-      this.history = [];
-      for (let b = 0; b < cfg.bands; b++) {
-        this.history.push(new Float32Array(cfg.histW));
-      }
-      this.writeCol = 0;
-      this.activeBands = cfg.bands;
-
+      this.objects = [];
+      this.bass = 0;
       this.time = 0;
+      this.pending = 0; // simulation steps owed
       this.lastTime = performance.now() / 1000;
 
       this.camCurrent = {
@@ -275,16 +292,12 @@
         speed: cfg.orbitSpeed,
       };
       this.camTarget = { ...this.camCurrent };
-      this.camHoldTimer = cfg.cameraHoldTime;
+      this.camHoldTimer = 0;
       this.camAngle = 0;
 
-      this.ridgeData = [];
-      this.perlinData = [];
-
       this._resize();
-      window.addEventListener("resize", () => this._resize());
-      this._buildBandMap(this.sampleRate);
-      this._buildScene();
+      new ResizeObserver(() => this._resize()).observe(this.canvas.parentElement);
+      this.rebuildCurrentTheme();
       this._loop();
     }
 
@@ -292,23 +305,20 @@
       const p = this.canvas.parentElement;
       const w = p.clientWidth;
       const h = p.clientHeight;
+      if (!w || !h) return;
       this.aspect = w / h;
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2, Math.sqrt(MAX_PIXELS / (w * h))));
       this.renderer.setSize(w, h);
       this.camera.aspect = this.aspect;
-      this.camera.updateProjectionMatrix();
     }
 
     _buildBandMap(sr) {
       this.sampleRate = sr;
-      const hzPerBin = sr / cfg.fftSize;
-      this.bandBinMap = [];
-      for (let i = 0; i < cfg.bands; i++) {
-        const f0 = cfg.freqLo * Math.pow(cfg.freqHi / cfg.freqLo, i / cfg.bands);
-        const f1 = cfg.freqLo * Math.pow(cfg.freqHi / cfg.freqLo, (i + 1) / cfg.bands);
-        const b0 = Math.max(0, Math.floor(f0 / hzPerBin));
-        const b1 = Math.min(this.binCount, Math.max(Math.ceil(f1 / hzPerBin), b0 + 1));
-        this.bandBinMap.push([b0, b1]);
-      }
+      const hzPerBin = sr / FFT_SIZE;
+      const edge = (i) =>
+        Math.min(BIN_COUNT - 2, (cfg.freqLo * Math.pow(cfg.freqHi / cfg.freqLo, i / cfg.bands)) / hzPerBin);
+      this.bandRange = Array.from({ length: cfg.bands }, (_, i) => [edge(i), edge(i + 1)]);
+      this.usedBins = Math.min(BIN_COUNT, Math.ceil(edge(cfg.bands)) + 2);
     }
 
     /* ---- audio ---- */
@@ -325,9 +335,8 @@
         this._buildBandMap(this.audioCtx.sampleRate);
         const src = this.audioCtx.createMediaElementSource(el);
         const analyser = this.audioCtx.createAnalyser();
-        analyser.fftSize = cfg.fftSize;
-        setDbRange(analyser, cfg.minDb, cfg.maxDb);
-        analyser.smoothingTimeConstant = cfg.fftSmooth;
+        analyser.fftSize = FFT_SIZE;
+        analyser.smoothingTimeConstant = 0;
         src.connect(analyser);
         this.delayNode = this.audioCtx.createDelay(1.0);
         this.delayNode.delayTime.value = cfg.audioDelay;
@@ -339,6 +348,7 @@
         this.radioAnalyser = analyser;
         if (!this._isCapture) this._showAnalyser(analyser);
         window.__wsOutput = output;
+        window.__wsRadioAnalyser = analyser;
         window.__wsApplyVolume();
       } catch (e) {
         console.warn("Visualizer: connect failed", e);
@@ -347,7 +357,8 @@
 
     _showAnalyser(analyser) {
       this.analyser = analyser;
-      this.rawData = analyser ? new Uint8Array(analyser.frequencyBinCount) : null;
+      this.rawData = new Float32Array(BIN_COUNT);
+      this.resetLevels();
     }
 
     resumeCtx() {
@@ -366,9 +377,8 @@
         }
 
         this._captureAnalyser = this.audioCtx.createAnalyser();
-        this._captureAnalyser.fftSize = cfg.fftSize;
-        setDbRange(this._captureAnalyser, Math.min(cfg.minDb, -90), cfg.maxDb);
-        this._captureAnalyser.smoothingTimeConstant = cfg.fftSmooth;
+        this._captureAnalyser.fftSize = FFT_SIZE;
+        this._captureAnalyser.smoothingTimeConstant = 0;
 
         const gain = this.audioCtx.createGain();
         gain.gain.value = 2.0;
@@ -415,446 +425,499 @@
 
     /* ---- frequency ---- */
 
-    _freq() {
+    // Reads the spectrum once per drawn frame. Smoothing happens in
+    // _updateHistory at a fixed rate, so the analyser's own is turned off.
+    _readSpectrum() {
       if (this.analyser && (this._isCapture || this.isPlaying)) {
-        if (this.analyser.smoothingTimeConstant !== cfg.fftSmooth)
-          this.analyser.smoothingTimeConstant = cfg.fftSmooth;
-        if (!this._isCapture) {
-          setDbRange(this.analyser, cfg.minDb, cfg.maxDb);
-          if (this.delayNode && this.delayNode.delayTime.value !== cfg.audioDelay)
-            this.delayNode.delayTime.value = cfg.audioDelay;
-        }
-
-        this.analyser.getByteFrequencyData(this.rawData);
-        for (let i = 0; i < this.binCount; i++) {
-          const r = this.rawData[i] / 255;
-          this.smoothed[i] += (r - this.smoothed[i]) * 1.0;
-        }
-        return;
+        if (this.delayNode && this.delayNode.delayTime.value !== cfg.audioDelay)
+          this.delayNode.delayTime.value = cfg.audioDelay;
+        this.analyser.getFloatFrequencyData(this.rawData);
+        const toLinear = Math.LN10 / 20;
+        for (let i = 0; i < BIN_COUNT; i++) this.magnitude[i] = Math.exp(this.rawData[i] * toLinear);
+        this.receiving = true;
+      } else if (this.receiving) {
+        this.magnitude.fill(0);
+        this.receiving = false;
       }
+    }
 
-      for (let i = 0; i < this.binCount; i++) {
-        this.smoothed[i] *= 0.92;
-      }
+    // Forget the last station's loudness so a quieter one isn't dwarfed by it
+    resetLevels() {
+      this.age = 0;
     }
 
     /* ---- history ---- */
 
+    // One simulation step. Always runs STEPS_PER_SEC times a second, so motion
+    // looks the same on 60 Hz and 144 Hz screens.
     _updateHistory() {
-      const bands = this.activeBands;
-      for (let b = 0; b < bands; b++) {
-        const [lo, hi] = this.bandBinMap[b];
-        let s = 0;
-        for (let j = lo; j < hi && j < this.binCount; j++) s += this.smoothed[j];
-        const raw = s / (hi - lo);
+      const { smoothed, levels, magnitude } = this;
+      // While young, use a running mean so levels settle quickly
+      const warmup = this.age / (this.age + 1);
+      this.age++;
 
-        this.bandAvg[b] += (raw - this.bandAvg[b]) * cfg.avgRate;
+      const keep = this.receiving ? Math.min(cfg.fftSmooth, warmup) : 0.92;
+      const minDb = this._isCapture ? Math.min(cfg.minDb, -90) : cfg.minDb;
+      const dbScale = 1 / Math.max(1, cfg.maxDb - minDb);
+      const toDb = 20 / Math.LN10;
+      for (let i = 0; i < this.usedBins; i++) {
+        smoothed[i] = magnitude[i] + (smoothed[i] - magnitude[i]) * keep;
+        const level = (Math.log(smoothed[i] + 1e-12) * toDb - minDb) * dbScale;
+        levels[i] = level < 0 ? 0 : level > 1 ? 1 : level;
+      }
 
+      const avgRate = Math.max(cfg.avgRate, 1 - warmup);
+      const peakDecay = this.age < STEPS_PER_SEC * 2 ? Math.max(cfg.peakDecay, 0.02) : cfg.peakDecay;
+
+      for (let b = 0; b < this.activeBands; b++) {
+        const raw = this._bandLevel(b);
+
+        this.bandAvg[b] += (raw - this.bandAvg[b]) * avgRate;
         if (raw > this.bandPeak[b]) this.bandPeak[b] = raw;
-        else this.bandPeak[b] += (raw - this.bandPeak[b]) * cfg.peakDecay;
+        else this.bandPeak[b] += (raw - this.bandPeak[b]) * peakDecay;
+
+        // Leave headroom at first, or every early sound counts as the loudest yet
+        if (this.age < STEPS_PER_SEC) this.bandPeak[b] = Math.max(this.bandPeak[b], raw + 0.08);
 
         const floor = this.bandAvg[b] * cfg.floorFactor;
-        const range = Math.max(this.bandPeak[b] - floor, 0.01);
+        const range = Math.max(this.bandPeak[b] - floor, 0.03);
         const norm = Math.min(1, Math.max(0, (raw - floor) / range));
 
-        if (norm > this.bandDisplay[b]) {
-          this.bandDisplay[b] += (norm - this.bandDisplay[b]) * 0.4;
-        } else {
-          this.bandDisplay[b] *= cfg.decay;
-        }
+        // Rise fast, fall at the decay rate, and settle on the level itself
+        const follow = (value, release) =>
+          value + (norm - value) * (norm > value ? 0.4 : release);
+        this.bandDisplay[b] = follow(this.bandDisplay[b], 1 - cfg.decay);
+        this.bandColorAmp[b] = follow(this.bandColorAmp[b], cfg.colorDecay);
 
-        if (norm > this.bandColorAmp[b]) {
-          this.bandColorAmp[b] += (norm - this.bandColorAmp[b]) * 0.4;
-        } else {
-          this.bandColorAmp[b] *= (1 - cfg.colorDecay);
-        }
-
-        this.history[b][this.writeCol] = this.bandDisplay[b];
+        this.history[b * this.histW + this.writeCol] = this.bandDisplay[b];
       }
-      this.writeCol = (this.writeCol + 1) % cfg.histW;
+      this.writeCol = (this.writeCol + 1) % this.histW;
+
+      const bassBands = Math.max(1, this.activeBands >> 2);
+      let bass = 0;
+      for (let b = 0; b < bassBands; b++) bass += this.bandDisplay[b];
+      this.bass += (bass / bassBands - this.bass) * 0.2;
+    }
+
+    // Bass bands are narrower than one FFT bin, so read between bins there;
+    // wider bands average the bins they cover, counting partial ones.
+    _bandLevel(b) {
+      const { levels } = this;
+      const [lo, hi] = this.bandRange[b];
+      if (hi - lo < 1) {
+        const mid = (lo + hi) / 2;
+        const i = Math.floor(mid);
+        return levels[i] + (levels[i + 1] - levels[i]) * (mid - i);
+      }
+      let sum = 0;
+      const first = Math.round(lo);
+      const last = Math.round(hi);
+      for (let i = first; i <= last; i++) {
+        sum += levels[i] * Math.max(0, Math.min(hi, i + 0.5) - Math.max(lo, i - 0.5));
+      }
+      return sum / (hi - lo);
+    }
+
+    // Unrolls each band's history oldest to newest, faded at both ends and smoothed
+    _smoothHistory(fadeLen) {
+      const cols = this.histW;
+      const out = this.smoothHist;
+      for (let b = 0; b < this.activeBands; b++) {
+        const start = b * cols;
+        for (let i = 0; i < cols; i++) {
+          let v = this.history[start + ((this.writeCol + i) % cols)];
+          const edge = Math.min(i, cols - 1 - i);
+          if (edge < fadeLen) {
+            const f = edge / fadeLen;
+            v *= f * f * (3 - 2 * f);
+          }
+          out[start + i] = v;
+        }
+        smoothPasses(out, start, 1, cols, cfg.smoothPasses);
+      }
     }
 
     /* ---- scene management ---- */
 
-    _buildScene() {
-      if (THEMES[currentTheme] === "wavestation") {
-        this._rebuildRidges();
-      } else {
-        this._rebuildPerlin();
+    rebuildCurrentTheme() {
+      this._clearScene();
+      if (cfg.bands !== this.activeBands || cfg.histW !== this.histW) {
+        this._allocBands();
+        this._buildBandMap(this.sampleRate);
       }
+      if (THEMES[currentTheme] === "wavestation") this._buildSurface();
+      else this._buildFlow();
+    }
+
+    _allocBands() {
+      const bands = (this.activeBands = cfg.bands);
+      const cols = (this.histW = cfg.histW);
+      this.history = new Float32Array(bands * cols);
+      this.smoothHist = new Float32Array(bands * cols);
+      this.bandAvg = new Float32Array(bands);
+      this.bandPeak = new Float32Array(bands);
+      this.bandDisplay = new Float32Array(bands);
+      this.bandColorAmp = new Float32Array(bands);
+      this.writeCol = 0;
+      this.age = 0;
     }
 
     _clearScene() {
-      this.ridgeData.forEach(d => {
-        this.scene.remove(d.line);
-        this.scene.remove(d.fillMesh);
-        d.lineGeo.dispose(); d.lineMat.dispose();
-        d.fillGeo.dispose(); d.fillMat.dispose();
+      this.objects.forEach((obj) => {
+        this.scene.remove(obj);
+        obj.geometry.dispose();
+        obj.material.dispose();
       });
-      this.ridgeData = [];
+      this.objects = [];
+      this.surface = null;
+      this.flow = null;
+    }
 
-      this.perlinData.forEach(d => {
-        this.scene.remove(d.line);
-        this.scene.remove(d.fillMesh);
-        d.geo.dispose(); d.mat.dispose();
-        d.fillGeo.dispose(); d.fillMat.dispose();
+    _add(obj, renderOrder) {
+      obj.frustumCulled = false; // vertices move every frame
+      obj.renderOrder = renderOrder;
+      this.scene.add(obj);
+      this.objects.push(obj);
+      return obj;
+    }
+
+    _fillMaterial() {
+      return new THREE.MeshBasicMaterial({
+        vertexColors: true, transparent: true, opacity: cfg.fillOpacity,
+        side: THREE.DoubleSide, depthWrite: false,
+        blending: cfg.glow ? THREE.AdditiveBlending : THREE.NormalBlending,
       });
-      this.perlinData = [];
     }
 
-    rebuildCurrentTheme() {
-      this._clearScene();
-
-      const bands = cfg.bands;
-      const histW = cfg.histW;
-      if (bands !== this.activeBands || histW !== this.history[0]?.length) {
-        this.activeBands = bands;
-        this.history = [];
-        for (let b = 0; b < bands; b++) {
-          this.history.push(new Float32Array(histW));
-        }
-        this.bandAvg = new Float32Array(bands).fill(0.15);
-        this.bandPeak = new Float32Array(bands).fill(0.3);
-        this.bandDisplay = new Float32Array(bands);
-        this.bandColorAmp = new Float32Array(bands);
-        this.writeCol = 0;
-        this._buildBandMap(this.sampleRate);
-      }
-
-      this._buildScene();
+    _lineMaterial() {
+      return new THREE.LineBasicMaterial({
+        vertexColors: true, transparent: true, opacity: cfg.lineOpacity, depthWrite: false,
+        blending: cfg.glow ? THREE.AdditiveBlending : THREE.NormalBlending,
+      });
     }
 
-    /* ======== WAVESTATION theme ======== */
-
-    _rebuildRidges() {
-      const bands = cfg.bands;
-      const histW = cfg.histW;
-
-      if (bands !== this.activeBands || histW !== this.history[0]?.length) {
-        this.activeBands = bands;
-        this.history = [];
-        for (let b = 0; b < bands; b++) this.history.push(new Float32Array(histW));
-        this.bandAvg = new Float32Array(bands).fill(0.15);
-        this.bandPeak = new Float32Array(bands).fill(0.3);
-        this.bandDisplay = new Float32Array(bands);
-        this.bandColorAmp = new Float32Array(bands);
-        this.writeCol = 0;
-        this._buildBandMap(this.sampleRate);
-      }
-
-      for (let b = 0; b < bands; b++) {
-        const bandT = bands > 1 ? b / (bands - 1) : 0.5;
-        const hz = cfg.freqLo * Math.pow(cfg.freqHi / cfg.freqLo, bandT);
-        const bandColor = bandColorAt(bandT, hz);
-        const zSpan = cfg.chartSize * cfg.lineSpacing;
-        const z = -zSpan / 2 + bandT * zSpan;
-
-        const linePos = new Float32Array(histW * 3);
-        for (let i = 0; i < histW; i++) {
-          linePos[i * 3] = -cfg.chartSize / 2 + (i / (histW - 1)) * cfg.chartSize;
-          linePos[i * 3 + 1] = 0;
-          linePos[i * 3 + 2] = z;
-        }
-        const lineGeo = new THREE.BufferGeometry();
-        lineGeo.setAttribute("position", new THREE.BufferAttribute(linePos, 3));
-        const lineMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: cfg.lineOpacity });
-        const line = new THREE.Line(lineGeo, lineMat);
-        this.scene.add(line);
-
-        const fillVerts = new Float32Array(histW * 2 * 3);
-        const fillGeo = new THREE.BufferGeometry();
-        fillGeo.setAttribute("position", new THREE.BufferAttribute(fillVerts, 3));
-        const indices = [];
-        for (let i = 0; i < histW - 1; i++) {
-          indices.push(i*2, i*2+1, (i+1)*2);
-          indices.push(i*2+1, (i+1)*2+1, (i+1)*2);
-        }
-        fillGeo.setIndex(indices);
-        const fillMat = new THREE.MeshBasicMaterial({
-          color: 0xffffff, transparent: true, opacity: cfg.fillOpacity,
-          side: THREE.DoubleSide, depthWrite: false,
-        });
-        const fillMesh = new THREE.Mesh(fillGeo, fillMat);
-        this.scene.add(fillMesh);
-
-        this.ridgeData.push({ line, lineGeo, lineMat, fillGeo, fillMat, fillMesh, bandColor, z });
-      }
+    // A band's color, faded toward the base color while it's quiet
+    _bandTint(b, out) {
+      const base = cfg.colorBase > 0.5 ? 0 : 1;
+      const blend = 1 - (1 - this.bandColorAmp[b]) * cfg.colorMix;
+      const c = this.bandColors[b];
+      out[0] = base + (c.r - base) * blend;
+      out[1] = base + (c.g - base) * blend;
+      out[2] = base + (c.b - base) * blend;
     }
 
-    _smoothPass(arr, passes) {
-      for (let p = 0; p < passes; p++) {
-        for (let i = 1; i < arr.length - 1; i++) {
-          arr[i] = arr[i] * 0.5 + (arr[i - 1] + arr[i + 1]) * 0.25;
-        }
-      }
-    }
+    /* ======== Surface: one line per band, drawn along its history ======== */
+    /* Every vertex has a resting point and a direction that sound pushes it in,
+       so a new shape only needs those two. */
 
-    _updateRidges() {
-      const histW = cfg.histW;
-      const raw = new Float32Array(histW);
-      const fadeLen = Math.min(40, Math.floor(histW * 0.08));
-
-      for (let b = 0; b < this.activeBands && b < this.ridgeData.length; b++) {
-        for (let i = 0; i < histW; i++) {
-          let v = this.history[b][(this.writeCol + i) % histW];
-          if (i < fadeLen) v *= i / fadeLen;
-          else if (i > histW - fadeLen) v *= (histW - i) / fadeLen;
-          raw[i] = v;
-        }
-
-        this._smoothPass(raw, cfg.smoothPasses);
-        const smooth = catmullRom(raw, histW);
-
-        const d = this.ridgeData[b];
-        const lineArr = d.lineGeo.getAttribute("position").array;
-        const fillArr = d.fillGeo.getAttribute("position").array;
-        const z = d.z;
-        d.lineMat.opacity = cfg.lineOpacity;
-        d.fillMat.opacity = cfg.fillOpacity;
-
-        const baseColor = cfg.colorBase > 0.5 ? _black : _white;
-        const cBlend = 1 - (1 - (this.bandColorAmp[b] || 0)) * cfg.colorMix;
-        d.lineMat.color.copy(baseColor).lerp(d.bandColor, cBlend);
-        d.fillMat.color.copy(baseColor).lerp(d.bandColor, cBlend);
-
-        const wfStr = cfg.waveFlowStrength;
-        const wfFreq = cfg.waveFlowFreq;
-        const wfT = this.time * cfg.waveFlowSpeed;
-
-        for (let i = 0; i < histW; i++) {
-          const baseX = -cfg.chartSize / 2 + (i / (histW - 1)) * cfg.chartSize;
-          const y = Math.max(0, smooth[i]) * cfg.peakHeight;
-
-          let x = baseX;
-          let zv = z;
-          if (wfStr > 0) {
-            const nx = baseX * wfFreq;
-            const nz = z * wfFreq;
-            x += simplex3(nx, nz, wfT) * wfStr;
-            zv += simplex3(nx + 100, nz + 100, wfT) * wfStr;
-          }
-
-          lineArr[i * 3]     = x;
-          lineArr[i * 3 + 1] = y;
-          lineArr[i * 3 + 2] = zv;
-          const ti = i * 2;
-          fillArr[ti * 3] = x;
-          fillArr[ti * 3 + 1] = y;
-          fillArr[ti * 3 + 2] = zv;
-          fillArr[(ti + 1) * 3] = x;
-          fillArr[(ti + 1) * 3 + 1] = 0;
-          fillArr[(ti + 1) * 3 + 2] = zv;
-        }
-
-        d.lineGeo.getAttribute("position").needsUpdate = true;
-        d.fillGeo.getAttribute("position").needsUpdate = true;
-      }
-    }
-
-    /* ======== PERLINSTATION theme ======== */
-    /* Dense flow field: many streamlines per band trace through a shared noise
-       vector field.  Audio amplitude modulates opacity, height, and reach. */
-
-    _rebuildPerlin() {
-      const bands = cfg.bands;
-
-      if (bands !== this.activeBands) {
-        this.activeBands = bands;
-        this.history = [];
-        for (let b = 0; b < bands; b++) this.history.push(new Float32Array(cfg.histW));
-        this.bandAvg = new Float32Array(bands).fill(0.15);
-        this.bandPeak = new Float32Array(bands).fill(0.3);
-        this.bandDisplay = new Float32Array(bands);
-        this.bandColorAmp = new Float32Array(bands);
-        this.writeCol = 0;
-        this._buildBandMap(this.sampleRate);
-      }
-
+    _buildSurface() {
+      const cols = this.histW;
+      const bands = this.activeBands;
+      const sphere = cfg.shape === "sphere";
+      // A sphere has bass at the equator and mirrors up to treble at both poles
+      const rows = sphere ? bands * 2 - 1 : bands;
+      const rowBand = Array.from({ length: rows }, (_, r) => (sphere ? Math.abs(r - (bands - 1)) : r));
+      const count = rows * cols;
+      const rest = new Float32Array(count * 3);
+      const push = new Float32Array(count * 3);
       const half = cfg.chartSize / 2;
 
-      for (let b = 0; b < bands; b++) {
-        const bandT = bands > 1 ? b / (bands - 1) : 0.5;
-        const hz = cfg.freqLo * Math.pow(cfg.freqHi / cfg.freqLo, bandT);
-        const bandColor = bandColorAt(bandT, hz);
-
-        for (let l = 0; l < cfg.flowPerBand; l++) {
-          const steps = cfg.flowSteps;
-          const positions = new Float32Array(steps * 3);
-          const colors = new Float32Array(steps * 3);
-          const geo = new THREE.BufferGeometry();
-          geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-          geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-          const mat = new THREE.LineBasicMaterial({
-            vertexColors: true, transparent: true, opacity: 0.05, depthWrite: false,
-          });
-          const line = new THREE.Line(geo, mat);
-          this.scene.add(line);
-
-          const fillVerts = new Float32Array(steps * 2 * 3);
-          const fillColors = new Float32Array(steps * 2 * 3);
-          const fillGeo = new THREE.BufferGeometry();
-          fillGeo.setAttribute("position", new THREE.BufferAttribute(fillVerts, 3));
-          fillGeo.setAttribute("color", new THREE.BufferAttribute(fillColors, 3));
-          const fillIdx = [];
-          for (let i = 0; i < steps - 1; i++) {
-            fillIdx.push(i*2, i*2+1, (i+1)*2);
-            fillIdx.push(i*2+1, (i+1)*2+1, (i+1)*2);
+      for (let r = 0; r < rows; r++) {
+        const t = rows > 1 ? r / (rows - 1) : 0.5;
+        for (let i = 0; i < cols; i++) {
+          const k = (r * cols + i) * 3;
+          const u = i / (cols - 1);
+          const turn = u * Math.PI * 2;
+          if (sphere) {
+            const lat = Math.PI * (0.04 + 0.92 * t);
+            push[k] = Math.sin(lat) * Math.cos(turn);
+            push[k + 1] = Math.cos(lat);
+            push[k + 2] = Math.sin(lat) * Math.sin(turn);
+            for (let a = 0; a < 3; a++) {
+              rest[k + a] = push[k + a] * half * 0.55;
+              push[k + a] *= 0.25 + 0.75 * Math.sin(lat); // calmer where the lines bunch up
+            }
+          } else if (cfg.shape === "ring") {
+            const radius = half * (0.25 + 0.75 * t * cfg.lineSpacing);
+            rest[k] = Math.cos(turn) * radius;
+            rest[k + 2] = Math.sin(turn) * radius;
+            push[k + 1] = 1;
+          } else {
+            rest[k] = (u - 0.5) * cfg.chartSize;
+            rest[k + 2] = (t - 0.5) * cfg.chartSize * cfg.lineSpacing;
+            push[k + 1] = 1;
           }
-          fillGeo.setIndex(fillIdx);
-          const fillMat = new THREE.MeshBasicMaterial({
-            vertexColors: true, transparent: true, opacity: cfg.fillOpacity,
-            side: THREE.DoubleSide, depthWrite: false,
-          });
-          const fillMesh = new THREE.Mesh(fillGeo, fillMat);
-          this.scene.add(fillMesh);
-
-          const seed = b * 31.7 + l * 3.1;
-          const sx = simplex3(seed, 0, 0) * half * 1.4;
-          const zSpan = cfg.chartSize * cfg.lineSpacing;
-          const zHalf = zSpan / 2;
-          const orderedZ = -zHalf + bandT * zSpan;
-          const baseZ = orderedZ * (1 - cfg.flowBandSpread) + (-zHalf + (simplex3(b * 7.3, 0.5, 0) + 1) * 0.5 * zSpan) * cfg.flowBandSpread;
-          const sz = baseZ + simplex3(0, seed, 0) * (zSpan / bands) * 0.6;
-
-          this.perlinData.push({ line, geo, mat, fillMesh, fillGeo, fillMat, band: b, bandT, bandColor, sx, sz, seed, lineIdx: l });
         }
       }
+
+      const position = dynamicAttribute(count);
+      const color = dynamicAttribute(count);
+
+      const lineIndex = [];
+      for (let r = 0; r < rows; r++) {
+        for (let i = 0; i < cols - 1; i++) lineIndex.push(r * cols + i, r * cols + i + 1);
+        if (cfg.grid && r < rows - 1) {
+          for (let i = 0; i < cols; i += cfg.grid) lineIndex.push(r * cols + i, (r + 1) * cols + i);
+        }
+      }
+      const lines = this._add(
+        new THREE.LineSegments(makeGeometry(position, color, lineIndex), this._lineMaterial()), 2);
+
+      // The fill either hangs from each line like a curtain or spans between lines
+      const sheet = cfg.fillStyle === "sheet";
+      const fillPosition = sheet ? position : dynamicAttribute(count * 2);
+      const fillColor = sheet ? color : dynamicAttribute(count * 2);
+      const fillIndex = [];
+      const quad = (a, b, c, d) => fillIndex.push(a, b, c, b, d, c);
+      for (let r = 0; r < (sheet ? rows - 1 : rows); r++) {
+        for (let i = 0; i < cols - 1; i++) {
+          const v = r * cols + i;
+          if (sheet) quad(v, v + cols, v + 1, v + cols + 1);
+          else quad(v * 2, v * 2 + 1, v * 2 + 2, v * 2 + 3);
+        }
+      }
+      const fill = this._add(
+        new THREE.Mesh(makeGeometry(fillPosition, fillColor, fillIndex), this._fillMaterial()), 1);
+
+      // Painted in the background color, this hides whatever is behind it
+      let mask = null;
+      if (cfg.occlude) {
+        mask = this._add(new THREE.Mesh(
+          makeGeometry(fillPosition, null, fillIndex),
+          new THREE.MeshBasicMaterial({
+            side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2,
+          })), 0);
+      }
+
+      if (cfg.sun) this._add(makeSun(half), 0);
+
+      this.surface = { rows, rowBand, rest, push, position, color, fillPosition, fillColor, sheet, lines, fill, mask };
+      this.bandColors = Array.from({ length: bands }, (_, b) => bandColorAt(bands > 1 ? b / (bands - 1) : 0.5));
+      this.heightColors = Array.from({ length: 64 }, (_, i) => bandColorAt(i / 63));
     }
 
-    _updatePerlin() {
-      const half = cfg.chartSize / 2;
-      const bound = half * 1.4;
-      const nf = cfg.flowNoiseFreq;
-      const t = this.time * cfg.flowNoiseSpeed;
-      const oct = Math.round(cfg.flowOctaves);
-      const steps = cfg.flowSteps;
-      const histW = cfg.histW;
-      const fadeStart = cfg.flowEdgeFade;
-      const fadeRange = Math.max(0.01, 1 - fadeStart);
-      const fadeLen = Math.min(40, Math.floor(histW * cfg.flowHistFade));
+    _updateSurface() {
+      const s = this.surface;
+      const cols = this.histW;
+      this._smoothHistory(Math.max(1, Math.floor(cols * cfg.edgeFade)));
+
+      const pos = s.position.array;
+      const col = s.color.array;
+      const fillPos = s.fillPosition.array;
+      const fillCol = s.fillColor.array;
+      const byHeight = cfg.colorBy === "height";
+      const tint = [0, 0, 0];
+      const flow = cfg.waveFlowStrength;
+      const freq = cfg.waveFlowFreq;
+      const flowT = this.time * cfg.waveFlowSpeed;
+
+      for (let r = 0; r < s.rows; r++) {
+        const band = s.rowBand[r];
+        this._bandTint(band, tint);
+        for (let i = 0; i < cols; i++) {
+          const v = r * cols + i;
+          const k = v * 3;
+          const amp = Math.max(0, this.smoothHist[band * cols + i]);
+          const h = amp * cfg.peakHeight;
+
+          let bx = s.rest[k];
+          const by = s.rest[k + 1];
+          let bz = s.rest[k + 2];
+          if (flow > 0) {
+            const nx = bx * freq;
+            const nz = bz * freq;
+            bx += simplex3(nx, nz, flowT) * flow;
+            bz += simplex3(nx + 100, nz + 100, flowT) * flow;
+          }
+          pos[k] = bx + s.push[k] * h;
+          pos[k + 1] = by + s.push[k + 1] * h;
+          pos[k + 2] = bz + s.push[k + 2] * h;
+
+          if (byHeight) {
+            const c = this.heightColors[Math.min(63, Math.floor(amp * 64))];
+            col[k] = c.r; col[k + 1] = c.g; col[k + 2] = c.b;
+          } else {
+            col[k] = tint[0]; col[k + 1] = tint[1]; col[k + 2] = tint[2];
+          }
+
+          if (!s.sheet) {
+            const f = v * 6;
+            for (let a = 0; a < 3; a++) {
+              fillPos[f + a] = pos[k + a];
+              fillCol[f + a] = fillCol[f + 3 + a] = col[k + a];
+            }
+            fillPos[f + 3] = bx; fillPos[f + 4] = by; fillPos[f + 5] = bz;
+          }
+        }
+      }
+
+      s.position.needsUpdate = s.color.needsUpdate = true;
+      s.fillPosition.needsUpdate = s.fillColor.needsUpdate = true;
+      s.lines.material.opacity = cfg.lineOpacity;
+      s.fill.material.opacity = cfg.fillOpacity;
+      if (s.mask) s.mask.material.color.setRGB(cfg.bgBrightness, cfg.bgBrightness, cfg.bgBrightness);
+    }
+
+    /* ======== Flow: many streamlines per band through a noise field ======== */
+    /* All lines share one geometry, and all fills another, so the whole scene is
+       two draw calls however many lines there are. */
+
+    _buildFlow() {
+      const bands = this.activeBands;
       const perBand = cfg.flowPerBand;
-      const maxStagger = Math.floor(histW * cfg.flowStagger);
-      const histSpan = Math.max(1, Math.floor(histW * cfg.flowHistWindow));
-      const hBlend = cfg.flowHistBlend;
+      const steps = cfg.flowSteps;
+      const lineCount = bands * perBand;
+      const half = cfg.chartSize / 2;
+      const zSpan = cfg.chartSize * cfg.lineSpacing;
 
-      const smoothCache = this._perlinSmoothCache || [];
-      const raw = new Float32Array(histW);
-
-      for (let b = 0; b < this.activeBands; b++) {
-        for (let i = 0; i < histW; i++) {
-          let v = this.history[b][(this.writeCol + i) % histW];
-          if (i < fadeLen) v *= i / fadeLen;
-          else if (i > histW - fadeLen) v *= (histW - i) / fadeLen;
-          raw[i] = v;
-        }
-        this._smoothPass(raw, cfg.smoothPasses);
-        smoothCache[b] = catmullRom(raw, histW);
-      }
-      this._perlinSmoothCache = smoothCache;
-
-      for (let p = 0; p < this.perlinData.length; p++) {
-        const d = this.perlinData[p];
-        const arr = d.geo.getAttribute("position").array;
-        const colArr = d.geo.getAttribute("color").array;
-        const fillArr = d.fillGeo.getAttribute("position").array;
-        const fillColArr = d.fillGeo.getAttribute("color").array;
-        const amp = this.bandDisplay[d.band] || 0;
-        const smooth = smoothCache[d.band];
-        if (!smooth) continue;
-
-        const stagger = Math.floor((d.lineIdx / perBand) * maxStagger);
-
-        const ss = cfg.flowStepSizeLo + (cfg.flowStepSizeHi - cfg.flowStepSizeLo) * d.bandT
-                 + amp * cfg.flowStepSizeReact;
-
-        d.mat.opacity = cfg.lineOpacity;
-        d.fillMat.opacity = cfg.fillOpacity;
-
-        const baseR = cfg.colorBase > 0.5 ? 0 : 1;
-        const baseG = baseR;
-        const baseB = baseR;
-        const cBlend = 1 - (1 - (this.bandColorAmp[d.band] || 0)) * cfg.colorMix;
-        const colR = baseR + (d.bandColor.r - baseR) * cBlend;
-        const colG = baseG + (d.bandColor.g - baseG) * cBlend;
-        const colB = baseB + (d.bandColor.b - baseB) * cBlend;
-
-        const drift = cfg.flowStartDrift;
-        const startX = d.sx + simplex3(d.seed, t * 0.15, 0) * drift;
-        const startZ = d.sz + simplex3(0, d.seed, t * 0.15) * drift * 0.5;
-
-        let cx = startX;
-        let cz = startZ;
-
-        for (let i = 0; i < steps; i++) {
-          const envelope = Math.pow(Math.sin((i / (steps - 1)) * Math.PI), cfg.envelopeSteep);
-          const angle = fbm3(cx * nf, cz * nf, t, oct) * Math.PI * 2;
-
-          const yNoise = (fbm3(cx * nf + 200, cz * nf + 200, t, 2) + 1) * 0.5;
-          const noiseY = amp * yNoise * cfg.peakHeight;
-
-          const histIdx = Math.min(histW - 1, histW - 1 - stagger + Math.floor(i * histSpan / steps));
-          const hVal = histIdx >= 0 ? Math.max(0, smooth[histIdx]) : 0;
-          const histY = hVal * cfg.peakHeight;
-
-          const y = (noiseY * (1 - hBlend) + histY * hBlend) * envelope;
-
-          arr[i * 3]     = cx;
-          arr[i * 3 + 1] = y;
-          arr[i * 3 + 2] = cz;
-
-          cx += Math.cos(angle) * ss;
-          cz += Math.sin(angle) * ss;
-        }
-
-        const fSmooth = Math.round(cfg.flowSmooth);
-        for (let s = 0; s < fSmooth; s++) {
-          for (let i = 1; i < steps - 1; i++) {
-            arr[i * 3 + 1] = arr[i * 3 + 1] * 0.5
-              + (arr[(i - 1) * 3 + 1] + arr[(i + 1) * 3 + 1]) * 0.25;
+      const streams = [];
+      const lineIndex = [];
+      const fillIndex = [];
+      for (let b = 0; b < bands; b++) {
+        const bandT = bands > 1 ? b / (bands - 1) : 0.5;
+        const ordered = (bandT - 0.5) * zSpan;
+        const scattered = simplex3(b * 7.3, 0.5, 0) * 0.5 * zSpan;
+        const baseZ = ordered + (scattered - ordered) * cfg.flowBandSpread;
+        for (let l = 0; l < perBand; l++) {
+          const seed = b * 31.7 + l * 3.1;
+          streams.push({
+            band: b, bandT, seed, lag: l / perBand,
+            x: simplex3(seed, 0, 0) * half * 1.4,
+            z: baseZ + simplex3(0, seed, 0) * (zSpan / bands) * 0.6,
+          });
+          const first = (streams.length - 1) * steps;
+          for (let i = 0; i < steps - 1; i++) {
+            const v = first + i;
+            lineIndex.push(v, v + 1);
+            fillIndex.push(v * 2, v * 2 + 1, v * 2 + 2, v * 2 + 1, v * 2 + 3, v * 2 + 2);
           }
         }
+      }
+
+      const position = dynamicAttribute(lineCount * steps);
+      const color = dynamicAttribute(lineCount * steps);
+      const fillPosition = dynamicAttribute(lineCount * steps * 2);
+      const fillColor = dynamicAttribute(lineCount * steps * 2);
+      const fill = this._add(
+        new THREE.Mesh(makeGeometry(fillPosition, fillColor, fillIndex), this._fillMaterial()), 1);
+      const lines = this._add(
+        new THREE.LineSegments(makeGeometry(position, color, lineIndex), this._lineMaterial()), 2);
+
+      this.flow = { streams, steps, position, color, fillPosition, fillColor, fill, lines, field: null };
+      this.bandColors = Array.from({ length: bands }, (_, b) => bandColorAt(bands > 1 ? b / (bands - 1) : 0.5));
+    }
+
+    // The noise varies slowly across the plane, so compute it on a grid and read
+    // between grid points instead of evaluating it at every vertex.
+    _updateField(t) {
+      const f = this.flow;
+      const octaves = Math.round(cfg.flowOctaves);
+      const extent = (cfg.chartSize / 2) * 1.4 + cfg.flowStartDrift;
+      const cell = Math.min(0.6, 0.3 / (cfg.flowNoiseFreq * 2 ** (octaves - 1)));
+      const size = Math.max(16, Math.min(96, Math.ceil((extent * 2) / cell) + 1));
+      if (!f.field || f.field.size !== size) f.field = { size, data: new Float32Array(size * size * 3) };
+      f.field.extent = extent;
+      f.field.scale = (size - 1) / (extent * 2);
+
+      const { data } = f.field;
+      for (let gz = 0, k = 0; gz < size; gz++) {
+        const z = (gz / f.field.scale - extent) * cfg.flowNoiseFreq;
+        for (let gx = 0; gx < size; gx++, k += 3) {
+          const x = (gx / f.field.scale - extent) * cfg.flowNoiseFreq;
+          const angle = fbm3(x, z, t, octaves) * Math.PI * 2;
+          data[k] = Math.cos(angle);
+          data[k + 1] = Math.sin(angle);
+          data[k + 2] = (fbm3(x + 200, z + 200, t, 2) + 1) * 0.5;
+        }
+      }
+    }
+
+    _updateFlow() {
+      const f = this.flow;
+      const { streams, steps } = f;
+      const cols = this.histW;
+      const half = cfg.chartSize / 2;
+      const t = this.time * cfg.flowNoiseSpeed;
+      this._smoothHistory(Math.max(1, Math.min(40, Math.floor(cols * cfg.flowHistFade))));
+      this._updateField(t);
+
+      const { size, data, extent, scale } = f.field;
+      const maxCell = size - 1.001;
+      const pos = f.position.array;
+      const col = f.color.array;
+      const fillPos = f.fillPosition.array;
+      const fillCol = f.fillColor.array;
+      const maxLag = Math.floor(cols * cfg.flowStagger);
+      const window = Math.max(1, Math.floor(cols * cfg.flowHistWindow));
+      const fadeStart = cfg.flowEdgeFade;
+      const fadeScale = 1 / Math.max(0.01, 1 - fadeStart);
+      const ySmooth = Math.round(cfg.flowSmooth);
+      const tint = [0, 0, 0];
+
+      const envelope = new Float32Array(steps);
+      for (let i = 0; i < steps; i++) {
+        envelope[i] = Math.pow(Math.max(0, Math.sin((i / (steps - 1)) * Math.PI)), cfg.envelopeSteep);
+      }
+
+      for (let n = 0; n < streams.length; n++) {
+        const d = streams[n];
+        const amp = this.bandDisplay[d.band];
+        const stepSize = cfg.flowStepSizeLo + (cfg.flowStepSizeHi - cfg.flowStepSizeLo) * d.bandT
+          + amp * cfg.flowStepSizeReact;
+        // Each line reads a window of history ending a little further in the past
+        const newest = cols - 1 - Math.floor(d.lag * maxLag);
+        const oldest = newest - window + 1;
+        const first = n * steps;
+
+        let x = d.x + simplex3(d.seed, t * 0.15, 0) * cfg.flowStartDrift;
+        let z = d.z + simplex3(0, d.seed, t * 0.15) * cfg.flowStartDrift * 0.5;
 
         for (let i = 0; i < steps; i++) {
-          const envelope = Math.pow(Math.sin((i / (steps - 1)) * Math.PI), cfg.envelopeSteep);
-          const px = arr[i * 3];
-          const py = arr[i * 3 + 1];
-          const pz = arr[i * 3 + 2];
+          const gx = Math.max(0, Math.min(maxCell, (x + extent) * scale));
+          const gz = Math.max(0, Math.min(maxCell, (z + extent) * scale));
+          const ix = gx | 0;
+          const iz = gz | 0;
+          const fx = gx - ix;
+          const fz = gz - iz;
+          const a = (iz * size + ix) * 3;
+          const b = a + size * 3;
+          const w00 = (1 - fx) * (1 - fz), w10 = fx * (1 - fz), w01 = (1 - fx) * fz, w11 = fx * fz;
+          const dx = data[a] * w00 + data[a + 3] * w10 + data[b] * w01 + data[b + 3] * w11;
+          const dz = data[a + 1] * w00 + data[a + 4] * w10 + data[b + 1] * w01 + data[b + 4] * w11;
+          const lift = data[a + 2] * w00 + data[a + 5] * w10 + data[b + 2] * w01 + data[b + 5] * w11;
 
-          const edgeX = Math.abs(px) / half;
-          const edgeZ = Math.abs(pz) / half;
-          const edge = Math.max(edgeX, edgeZ);
-          const fade = edge < fadeStart ? 1 : Math.max(0, 1 - (edge - fadeStart) / fadeRange);
-
-          const eFade = fade * envelope;
-          const fr = colR * fade;
-          const fg = colG * fade;
-          const fb = colB * fade;
-
-          colArr[i * 3]     = fr;
-          colArr[i * 3 + 1] = fg;
-          colArr[i * 3 + 2] = fb;
-
-          const ti = i * 2;
-          fillArr[ti * 3]         = px;
-          fillArr[ti * 3 + 1]     = py;
-          fillArr[ti * 3 + 2]     = pz;
-          fillArr[(ti+1) * 3]     = px;
-          fillArr[(ti+1) * 3 + 1] = 0;
-          fillArr[(ti+1) * 3 + 2] = pz;
-
-          fillColArr[ti * 3]         = colR * eFade;
-          fillColArr[ti * 3 + 1]     = colG * eFade;
-          fillColArr[ti * 3 + 2]     = colB * eFade;
-          fillColArr[(ti+1) * 3]     = 0;
-          fillColArr[(ti+1) * 3 + 1] = 0;
-          fillColArr[(ti+1) * 3 + 2] = 0;
+          const h = oldest + Math.floor((i * window) / steps);
+          const past = h >= 0 ? this.smoothHist[d.band * cols + h] : 0;
+          const k = (first + i) * 3;
+          pos[k] = x;
+          pos[k + 1] = (amp * lift * (1 - cfg.flowHistBlend) + past * cfg.flowHistBlend)
+            * cfg.peakHeight * envelope[i];
+          pos[k + 2] = z;
+          x += dx * stepSize;
+          z += dz * stepSize;
         }
 
-        d.geo.getAttribute("position").needsUpdate = true;
-        d.geo.getAttribute("color").needsUpdate = true;
-        d.fillGeo.getAttribute("position").needsUpdate = true;
-        d.fillGeo.getAttribute("color").needsUpdate = true;
+        smoothPasses(pos, first * 3 + 1, 3, steps, ySmooth);
+
+        this._bandTint(d.band, tint);
+        for (let i = 0; i < steps; i++) {
+          const k = (first + i) * 3;
+          const q = k * 2;
+          const edge = Math.max(Math.abs(pos[k]), Math.abs(pos[k + 2])) / half;
+          const fade = edge < fadeStart ? 1 : Math.max(0, 1 - (edge - fadeStart) * fadeScale);
+          for (let c = 0; c < 3; c++) {
+            col[k + c] = tint[c] * fade;
+            fillCol[q + c] = tint[c] * fade * envelope[i]; // the bottom edge stays black
+            fillPos[q + c] = fillPos[q + 3 + c] = pos[k + c];
+          }
+          fillPos[q + 4] = 0;
+        }
       }
+
+      f.position.needsUpdate = f.color.needsUpdate = true;
+      f.fillPosition.needsUpdate = f.fillColor.needsUpdate = true;
+      f.lines.material.opacity = cfg.lineOpacity;
+      f.fill.material.opacity = cfg.fillOpacity;
     }
 
     /* ---- camera orbit ---- */
@@ -870,53 +933,39 @@
     }
 
     _updateCamera(dt) {
-      let angle, height, radius, fov;
-
-      if (cfg.cameraLock > 0.5) {
-        angle = cfg.cameraAngle * Math.PI / 180;
-        height = cfg.orbitHeight;
-        radius = cfg.orbitRadius;
-        fov = cfg.fov;
-      } else if (cfg.cameraAuto > 0.5) {
+      const cam = this.camCurrent;
+      if (cfg.cameraAuto > 0.5 && cfg.cameraLock <= 0.5) {
         this.camHoldTimer -= dt;
         if (this.camHoldTimer <= 0) {
           this._pickCamTarget();
           this.camHoldTimer = cfg.cameraHoldTime;
         }
-
         const lr = 1 - Math.pow(1 - cfg.cameraLerpRate, dt * 60);
-        this.camCurrent.height += (this.camTarget.height - this.camCurrent.height) * lr;
-        this.camCurrent.fov += (this.camTarget.fov - this.camCurrent.fov) * lr;
-        this.camCurrent.radius += (this.camTarget.radius - this.camCurrent.radius) * lr;
-        this.camCurrent.speed += (this.camTarget.speed - this.camCurrent.speed) * lr;
-
-        this.camAngle += this.camCurrent.speed * dt;
-        angle = this.camAngle;
-        height = this.camCurrent.height;
-        radius = this.camCurrent.radius;
-        fov = this.camCurrent.fov;
+        for (const key in cam) cam[key] += (this.camTarget[key] - cam[key]) * lr;
       } else {
-        this.camAngle = this.time * cfg.orbitSpeed;
-        angle = this.camAngle;
-        height = cfg.orbitHeight;
-        radius = cfg.orbitRadius;
-        fov = cfg.fov;
-
-        this.camCurrent.height = height;
-        this.camCurrent.fov = fov;
-        this.camCurrent.radius = radius;
-        this.camCurrent.speed = cfg.orbitSpeed;
+        cam.height = cfg.orbitHeight;
+        cam.fov = cfg.fov;
+        cam.radius = cfg.orbitRadius;
+        cam.speed = cfg.orbitSpeed;
+        this.camHoldTimer = 0; // pick a viewpoint as soon as auto is turned on
       }
+
+      // Accumulate the angle, so changing the speed doesn't jump the camera
+      if (cfg.cameraLock > 0.5) this.camAngle = cfg.cameraAngle * Math.PI / 180;
+      else this.camAngle += cam.speed * dt;
 
       this.camera.position.set(
-        Math.sin(angle) * radius,
-        height,
-        Math.cos(angle) * radius
+        Math.sin(this.camAngle) * cam.radius,
+        cam.height,
+        Math.cos(this.camAngle) * cam.radius
       );
-      if (this.camera.fov !== fov) {
-        this.camera.fov = fov;
-        this.camera.updateProjectionMatrix();
-      }
+      this.camera.fov = cam.fov;
+      // Field of view is vertical, so widen the picture to match the canvas:
+      // fill wide screens, and keep the sides in frame on tall ones
+      let fit = this.aspect > 2 ? Math.min(this.aspect / 2, 1.5) : Math.min(this.aspect / 1.4, 1);
+      if (cfg.sun) fit = Math.max(fit, 1); // a landscape should run off the sides
+      this.camera.zoom = fit * (1 + cfg.pulse * this.bass);
+      this.camera.updateProjectionMatrix();
       this.camera.lookAt(0, 0.3, 0);
     }
 
@@ -925,23 +974,21 @@
     _loop() {
       requestAnimationFrame(() => this._loop());
       const now = performance.now() / 1000;
-      const dt = Math.min(now - this.lastTime, 0.06);
+      const dt = Math.min(now - this.lastTime, 0.1);
       this.lastTime = now;
       this.time += dt;
 
-      this._freq();
-      this._updateHistory();
+      this._readSpectrum();
+      this.pending += dt * STEPS_PER_SEC;
+      for (; this.pending >= 1; this.pending--) this._updateHistory();
 
-      if (THEMES[currentTheme] === "wavestation") {
-        this._updateRidges();
-      } else {
-        this._updatePerlin();
-      }
+      if (this.surface) this._updateSurface();
+      else if (this.flow) this._updateFlow();
 
       this._updateCamera(dt);
 
       const bgV = cfg.bgBrightness;
-      this.renderer.setClearColor(new THREE.Color(bgV, bgV, bgV), 1);
+      this.renderer.setClearColor(this.bgColor.setRGB(bgV, bgV, bgV), 1);
 
       const inverted = cfg.invert > 0.5;
       this.canvas.style.filter = inverted ? "invert(1)" : "";
@@ -959,7 +1006,6 @@
 
   window.__vizCfg = cfg;
   window.__vizRebuild = () => viz.rebuildCurrentTheme();
-  window.__vizResize = () => viz._resize();
 
   /* ===== Theme visibility ===== */
 
@@ -1015,7 +1061,6 @@
       } else {
         resetFsIdle();
       }
-      setTimeout(() => viz._resize(), 100);
     });
   }
 
@@ -1154,8 +1199,8 @@
       settings: {
         orbitRadius: 20, orbitHeight: 5, orbitSpeed: 0.15, fov: 50,
         cameraAuto: 0, cameraHoldTime: 15, cameraLerpRate: 0.008, cameraLock: 0, cameraAngle: 0,
-        bands: 24, peakHeight: 2.0, chartSize: 16, histW: 250,
-        smoothPasses: 12, fftSmooth: 0.95,
+        bands: 32, peakHeight: 2.0, chartSize: 16, histW: 250,
+        smoothPasses: 20, fftSmooth: 0.99,
         decay: 0.10, avgRate: 0.003, peakDecay: 0.0005, floorFactor: 0.99,
         lineSpacing: 1.0, lineOpacity: 1.0, fillOpacity: 0.10,
         colorMix: 0, colorDecay: 0.03, colorBase: 0,
@@ -1183,57 +1228,72 @@
       },
     },
     {
-      name: "Pulsar", mode: "wavestation", // stacked white lines, seen head-on
+      name: "Pulsar", mode: "wavestation", // stacked white lines hiding each other, seen head-on
       settings: {
-        palette: "#ffffff",
-        cameraLock: 1, cameraAngle: 0, orbitRadius: 21, orbitHeight: 13, fov: 42,
-        bands: 40, peakHeight: 2.75, smoothPasses: 6, fillOpacity: 0.03,
+        palette: "#ffffff", occlude: 1, edgeFade: 0.38,
+        cameraLock: 1, cameraAngle: 0, orbitRadius: 22, orbitHeight: 15, fov: 36,
+        bands: 48, histW: 220, chartSize: 15, lineSpacing: 1.05, peakHeight: 2.7,
+        smoothPasses: 4, fftSmooth: 0.8, decay: 0.5, fillOpacity: 0,
       },
     },
     {
-      name: "Ocean", mode: "wavestation",
+      name: "Ocean", mode: "wavestation", // a rolling sheet of water that foams at the crests
       settings: {
-        palette: "#0a4d8c,#00a6c7,#a5fff0",
-        orbitHeight: 7, orbitSpeed: 0.06, peakHeight: 2.5, smoothPasses: 18,
-        decay: 0.6, fillOpacity: 0.16,
-        waveFlowStrength: 1.2, waveFlowFreq: 0.12, waveFlowSpeed: 0.15,
+        palette: "#02182b,#04507a,#0a9fb5,#d8fff6", colorBy: "height", fillStyle: "sheet", occlude: 1,
+        orbitRadius: 19, orbitHeight: 7, orbitSpeed: 0.04, chartSize: 22,
+        bands: 40, peakHeight: 2.6, smoothPasses: 16, fftSmooth: 0.93, decay: 0.9,
+        lineOpacity: 0.75, fillOpacity: 0.4,
+        waveFlowStrength: 1.4, waveFlowFreq: 0.12, waveFlowSpeed: 0.2,
       },
     },
     {
-      name: "Ember", mode: "wavestation",
+      name: "Ember", mode: "wavestation", // a ring of fire
       settings: {
-        palette: "#b3001b,#ff4d00,#ffd166",
-        orbitRadius: 20, orbitHeight: 5, orbitSpeed: 0.1, peakHeight: 3.5,
-        bands: 28, smoothPasses: 5, fillOpacity: 0.12,
-        waveFlowStrength: 0.35, waveFlowFreq: 0.3, waveFlowSpeed: 0.3,
+        palette: "#3a0500,#c21807,#ff6a00,#ffd166,#fff6d8", colorBy: "height", shape: "ring", glow: 1,
+        orbitRadius: 17, orbitHeight: 8, orbitSpeed: 0.12, pulse: 0.12,
+        bands: 28, histW: 300, chartSize: 17, peakHeight: 4.5,
+        smoothPasses: 3, fftSmooth: 0.75, decay: 0.7, lineOpacity: 0.65, fillOpacity: 0.055,
+        waveFlowStrength: 0.45, waveFlowFreq: 0.35, waveFlowSpeed: 0.5,
       },
     },
     {
-      name: "Synthwave", mode: "wavestation",
+      name: "Synthwave", mode: "wavestation", // neon wireframe hills running to a striped sun
       settings: {
-        palette: "#ff2a6d,#b14cff,#05d9e8",
-        orbitRadius: 18, orbitHeight: 3, orbitSpeed: 0.12, fov: 60,
-        bands: 20, peakHeight: 3, smoothPasses: 3, lineSpacing: 1.3, fillOpacity: 0.18,
+        palette: "#ff2a9d,#b14cff,#05d9e8,#b14cff,#ff2a9d", fillStyle: "sheet", occlude: 1, grid: 6, sun: 1,
+        cameraLock: 1, cameraAngle: 90, orbitRadius: 13, orbitHeight: 3.2, fov: 62,
+        bands: 30, histW: 180, chartSize: 20, lineSpacing: 1.6, peakHeight: 2.6, edgeFade: 0.14,
+        smoothPasses: 5, fftSmooth: 0.85, decay: 0.8, fillOpacity: 0.12,
       },
     },
     {
-      name: "Aurora", mode: "perlinstation",
+      name: "Aurora", mode: "perlinstation", // tall glowing curtains
       settings: {
-        palette: "#00ff9c,#00b3ff,#b14cff",
-        orbitRadius: 22, orbitHeight: 8, orbitSpeed: 0.05,
-        bands: 24, peakHeight: 5, histW: 200, smoothPasses: 20,
-        fftSmooth: 0.85, decay: 0.8, avgRate: 0.02, floorFactor: 0.9,
-        lineOpacity: 0.45, fillOpacity: 0.16,
-        flowPerBand: 10, flowSteps: 28, flowNoiseFreq: 0.05, flowNoiseSpeed: 0.05,
-        flowEdgeFade: 0.3, flowStepSizeLo: 0.17, flowStepSizeHi: 0.22, flowStepSizeReact: 0.25,
+        palette: "#00ff9c,#1fd6c1,#3b8cff,#b14cff", glow: 1,
+        orbitRadius: 20, orbitHeight: 4, orbitSpeed: 0.04,
+        bands: 24, peakHeight: 7, histW: 200, smoothPasses: 20,
+        fftSmooth: 0.9, decay: 0.92, avgRate: 0.01, floorFactor: 0.85,
+        lineOpacity: 0.1, fillOpacity: 0.035, chartSize: 22,
+        flowPerBand: 12, flowSteps: 60, flowNoiseFreq: 0.045, flowNoiseSpeed: 0.06,
+        flowEdgeFade: 0.35, flowStepSizeLo: 0.14, flowStepSizeHi: 0.2, flowStepSizeReact: 0.1,
+        flowHistWindow: 0.4, flowHistBlend: 0.45, flowHistFade: 0.05, flowSmooth: 4, envelopeSteep: 1.8,
       },
     },
     {
-      name: "Paper", mode: "wavestation", // ink on white, via the negative filter
+      name: "Nova", mode: "wavestation", // a star that flares with the music
       settings: {
-        palette: "#ffffff", invert: 1,
-        orbitHeight: 9, orbitSpeed: 0.05, bands: 32, peakHeight: 2.5,
-        smoothPasses: 8, lineOpacity: 0.8, fillOpacity: 0.04,
+        palette: "#ffd27a,#ff5e8a,#7a5cff,#38d6ff", shape: "sphere", fillStyle: "sheet", occlude: 1,
+        orbitRadius: 21, orbitHeight: 7, orbitSpeed: 0.18, pulse: 0.15,
+        bands: 22, histW: 260, chartSize: 17, peakHeight: 3, grid: 5,
+        smoothPasses: 6, fftSmooth: 0.85, decay: 0.75, lineOpacity: 0.8, fillOpacity: 0.3,
+      },
+    },
+    {
+      name: "Paper", mode: "wavestation", // ink contours on white, via the negative filter
+      settings: {
+        palette: "#ffffff", invert: 1, shape: "ring", occlude: 1,
+        orbitHeight: 15, orbitRadius: 16, orbitSpeed: 0.05,
+        bands: 40, histW: 320, chartSize: 18, peakHeight: 1.8,
+        smoothPasses: 8, fftSmooth: 0.88, decay: 0.7, lineOpacity: 0.85, fillOpacity: 0.03,
       },
     },
   ];
@@ -1492,6 +1552,8 @@
     });
   }
 
+  applyTheme(0);
+
   /* ===== Audio hook ===== */
 
   function hookAudio() {
@@ -1504,6 +1566,7 @@
       viz.connectAudio(audio);
       viz.resumeCtx();
       viz.isPlaying = true;
+      if (!viz._isCapture) viz.resetLevels();
     });
     audio.addEventListener("pause", () => {
       viz.isPlaying = false;
