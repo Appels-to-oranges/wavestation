@@ -56,7 +56,7 @@
             <div class="theme-list" id="theme-list"></div>
           </div>
 
-          <div class="settings-group">
+          <div class="settings-group" data-themes="wavestation perlinstation nova">
             <span class="settings-group-label">Camera</span>
             <label class="setting-row" title="Distance of the camera from center (world units)">
               <span class="setting-label">Orbit Radius</span>
@@ -114,12 +114,12 @@
               <input type="range" class="setting-slider" id="s-bands" min="4" max="48" step="1" value="24" />
               <span class="setting-val" id="sv-bands">24</span>
             </label>
-            <label class="setting-row" title="Maximum height of peaks at full amplitude (world units)">
+            <label data-themes="wavestation perlinstation nova" class="setting-row" title="Maximum height of peaks at full amplitude (world units)">
               <span class="setting-label">Peak Height</span>
               <input type="range" class="setting-slider" id="s-peak-height" min="0.5" max="10" step="0.25" value="2" />
               <span class="setting-val" id="sv-peak-height">2</span>
             </label>
-            <label class="setting-row" title="Width of the visualizer plane (world units)">
+            <label data-themes="wavestation perlinstation nova" class="setting-row" title="Width of the visualizer plane (world units)">
               <span class="setting-label">Chart Size</span>
               <input type="range" class="setting-slider" id="s-chart-size" min="2" max="20" step="0.5" value="16" />
               <span class="setting-val" id="sv-chart-size">16</span>
@@ -128,7 +128,7 @@
 
           <div class="settings-group">
             <span class="settings-group-label">Smoothing</span>
-            <label class="setting-row" title="How many times to smooth the history curve — higher = softer peaks">
+            <label data-themes="wavestation perlinstation nova" class="setting-row" title="How many times to smooth the history curve — higher = softer peaks">
               <span class="setting-label">Smooth Passes</span>
               <input type="range" class="setting-slider" id="s-smooth-passes" min="0" max="20" step="1" value="12" />
               <span class="setting-val" id="sv-smooth-passes">12</span>
@@ -171,12 +171,12 @@
               <input type="range" class="setting-slider" id="s-line-spacing" min="0.2" max="3" step="0.05" value="1" />
               <span class="setting-val" id="sv-line-spacing">1</span>
             </label>
-            <label class="setting-row" title="Line opacity (0–1)">
+            <label data-themes="wavestation perlinstation nova" class="setting-row" title="Line opacity (0–1)">
               <span class="setting-label">Line Opacity</span>
               <input type="range" class="setting-slider" id="s-line-opacity" min="0" max="1" step="0.05" value="1" />
               <span class="setting-val" id="sv-line-opacity">1</span>
             </label>
-            <label class="setting-row" title="Fill area opacity (0–1)">
+            <label data-themes="wavestation perlinstation nova" class="setting-row" title="Fill area opacity (0–1)">
               <span class="setting-label">Fill Opacity</span>
               <input type="range" class="setting-slider" id="s-fill-opacity" min="0" max="1" step="0.01" value="0.10" />
               <span class="setting-val" id="sv-fill-opacity">0.10</span>
@@ -203,6 +203,30 @@
             <label class="setting-row setting-row-check" title="Invert the entire color scheme — black becomes white, colors flip to complement">
               <span class="setting-label">Negative</span>
               <input type="checkbox" id="s-invert" />
+            </label>
+          </div>
+
+          <div class="settings-group" data-themes="drops">
+            <span class="settings-group-label">Drops</span>
+            <label class="setting-row" title="How easily the music drops a sphere — higher = more of them">
+              <span class="setting-label">Amount</span>
+              <input type="range" class="setting-slider" id="s-drop-amount" min="0" max="1" step="0.05" value="0.5" />
+              <span class="setting-val" id="sv-drop-amount">0.5</span>
+            </label>
+            <label class="setting-row" title="Size of the spheres">
+              <span class="setting-label">Size</span>
+              <input type="range" class="setting-slider" id="s-drop-size" min="0.3" max="2" step="0.05" value="1" />
+              <span class="setting-val" id="sv-drop-size">1</span>
+            </label>
+            <label class="setting-row" title="How quickly they fall">
+              <span class="setting-label">Gravity</span>
+              <input type="range" class="setting-slider" id="s-drop-gravity" min="2" max="40" step="1" value="14" />
+              <span class="setting-val" id="sv-drop-gravity">14</span>
+            </label>
+            <label class="setting-row" title="How much speed they keep when they land">
+              <span class="setting-label">Bounce</span>
+              <input type="range" class="setting-slider" id="s-drop-bounce" min="0" max="0.9" step="0.05" value="0.45" />
+              <span class="setting-val" id="sv-drop-bounce">0.45</span>
             </label>
           </div>
 
@@ -302,7 +326,7 @@
             </label>
           </div>
 
-          <div class="settings-group">
+          <div class="settings-group" data-themes="wavestation perlinstation nova">
             <span class="settings-group-label">History</span>
             <label class="setting-row" title="Number of amplitude samples stored — more = longer visible song history">
               <span class="setting-label">History Length</span>

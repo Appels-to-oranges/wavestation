@@ -71,6 +71,11 @@
     flowHistBlend: 0.2,
     flowBandSpread: 0,
     flowSmooth: 3,
+
+    dropAmount: 0.5,
+    dropSize: 1,
+    dropGravity: 14,
+    dropBounce: 0.45,
   };
 
   const baseCfg = { ...cfg };
@@ -78,11 +83,17 @@
   const FFT_SIZE = 4096;
   const BIN_COUNT = FFT_SIZE / 2;
   const EDGE_FADE = 0.08; // share of the history that tapers off at each end of a ridge
+  const MAX_DROPS = 400;
+  // Far back with a narrow view, so spheres near the sides stay round
+  const DROP_CAMERA = { y: 6, z: 40, fov: 21 };
+  const DROP_FLOOR = -6.5;
+  const DROP_ENTRY_SPEED = 6;
+  const DROP_LINGER = 1.6; // seconds from landing to gone
   const MAX_PIXELS = 2600000; // keeps large and high-density screens smooth
 
   // The ways of drawing, and how many simulation steps each runs a second. Rates
   // in the settings are per step, so a higher number moves and reacts faster.
-  const STEP_RATES = { wavestation: 240, perlinstation: 60, nova: 60 };
+  const STEP_RATES = { wavestation: 240, perlinstation: 60, nova: 60, drops: 60 };
   const THEMES = Object.keys(STEP_RATES);
   let currentTheme = 0;
 
@@ -207,8 +218,8 @@
     return geo;
   }
 
-  // A soft round glow that always faces the camera
-  function makeHalo() {
+  // A round spot, fading to nothing at its edge
+  function haloTexture() {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 256;
     const ctx = canvas.getContext("2d");
@@ -218,10 +229,20 @@
     }
     ctx.fillStyle = glow;
     ctx.fillRect(0, 0, 256, 256);
+    return new THREE.CanvasTexture(canvas);
+  }
+
+  // A soft glow that always faces the camera
+  function makeHalo() {
     return new THREE.Sprite(new THREE.SpriteMaterial({
-      map: new THREE.CanvasTexture(canvas), transparent: true, depthWrite: false, depthTest: false,
+      map: haloTexture(), transparent: true, depthWrite: false, depthTest: false,
       blending: THREE.AdditiveBlending,
     }));
+  }
+
+  // How far a band has to rise to drop a ball
+  function dropThreshold() {
+    return 0.65 - 0.55 * cfg.dropAmount;
   }
 
   /* ===== Hz → nm → RGB ===== */
@@ -273,6 +294,11 @@
       this.aspect = 1;
       this.camera = new THREE.PerspectiveCamera(cfg.fov, 1, 0.1, 200);
       this.scene = new THREE.Scene();
+      // Only the falling spheres are shaded; everything else ignores these
+      this.scene.add(new THREE.AmbientLight(0xffffff, 1.6));
+      const light = new THREE.DirectionalLight(0xffffff, 2.6);
+      light.position.set(-4, 10, 9);
+      this.scene.add(light);
 
       this.audioCtx = null;
       this.analyser = null; // whichever source is on screen: radio or capture
@@ -443,7 +469,7 @@
     _syncAudio() {
       if (!this.delayLines) return;
       const key = [currentTheme, cfg.histW, cfg.fftSmooth, cfg.decay, cfg.avgRate, cfg.peakDecay,
-        cfg.floorFactor, cfg.minDb, cfg.maxDb].join();
+        cfg.floorFactor, cfg.minDb, cfg.maxDb, cfg.dropAmount].join();
       if (key !== this.lagKey) {
         this.lagKey = key;
         this.lag = this._measureLag();
@@ -479,6 +505,12 @@
         const level = (20 * Math.log10(smoothed) - cfg.minDb) / Math.max(1, cfg.maxDb - cfg.minDb);
         followBand(band, 0, Math.min(1, Math.max(0, level)), Math.max(cfg.avgRate, 1 / (i + 1)), cfg.peakDecay);
         output[i] = band.bandDisplay[0];
+      }
+      if (this.drops) {
+        // A ball drops on the way up, then takes a moment to come into view
+        const last = output.subarray(total - beat);
+        const release = last.findIndex((v) => v - output[total - beat - 1] >= dropThreshold());
+        return Math.max(0, release) / this.stepRate + 0.5 / DROP_ENTRY_SPEED + FFT_SIZE / 2 / this.sampleRate;
       }
       let steps = 0;
       let best = -1;
@@ -552,6 +584,7 @@
         this.history[b * this.histW + this.writeCol] = this.bandDisplay[b];
       }
       this.writeCol = (this.writeCol + 1) % this.histW;
+      if (this.drops) this._releaseDrops();
 
       const bassBands = Math.max(1, this.activeBands >> 2);
       let bass = 0;
@@ -608,7 +641,7 @@
       }
       this.stepRate = STEP_RATES[THEMES[currentTheme]];
       this.bandColors = Array.from({ length: cfg.bands }, (_, b) => bandColorAt(cfg.bands > 1 ? b / (cfg.bands - 1) : 0.5));
-      const build = { wavestation: "_buildRidges", perlinstation: "_buildFlow", nova: "_buildNova" };
+      const build = { wavestation: "_buildRidges", perlinstation: "_buildFlow", nova: "_buildNova", drops: "_buildDrops" };
       this[build[THEMES[currentTheme]]]();
     }
 
@@ -637,6 +670,7 @@
       this.ridges = null;
       this.flow = null;
       this.nova = null;
+      this.drops = null;
     }
 
     _add(obj, renderOrder) {
@@ -739,17 +773,16 @@
     }
 
     /* ======== Nova: a calm globe with ripples crossing it ======== */
-    /* Each ring is a band, bass at the equator and treble at both poles. Sound
+    /* Each ring is a band, from bass at the bottom to treble at the top. Sound
        appears along one meridian and drifts around both sides, fading as it goes. */
 
     _buildNova() {
-      const bands = this.activeBands;
-      const rows = bands * 2 - 1;
+      const rows = this.activeBands;
       const cols = this.histW * 2 - 2; // out along the history and back again
       const count = rows * cols;
       const outward = new Float32Array(count * 3);
       for (let r = 0; r < rows; r++) {
-        const lat = Math.PI * (0.03 + 0.94 * (rows > 1 ? r / (rows - 1) : 0.5));
+        const lat = Math.PI * (0.97 - 0.94 * (rows > 1 ? r / (rows - 1) : 0.5));
         for (let i = 0; i < cols; i++) {
           const k = (r * cols + i) * 3;
           const turn = (i / cols) * Math.PI * 2;
@@ -773,7 +806,6 @@
       }
 
       const halo = this._add(makeHalo(), 0);
-      halo.material.color.copy(bandColorAt(0.5));
       // Painted in the background color, this hides the far side of the globe
       const mask = this._add(new THREE.Mesh(
         makeGeometry(position, null, fillIndex),
@@ -789,25 +821,23 @@
 
     _updateNova() {
       const s = this.nova;
-      const bands = this.activeBands;
       const samples = this.histW;
       const { rows, cols, outward } = s;
       this._smoothHistory(0);
       // Blend neighboring bands too, so the surface swells instead of splitting
-      for (let i = 0; i < samples; i++) smoothPasses(this.smoothHist, i, samples, bands, 20, true);
+      for (let i = 0; i < samples; i++) smoothPasses(this.smoothHist, i, samples, rows, 20, true);
 
       const radius = cfg.chartSize * 0.3 * (1 + 0.05 * this.bass);
       const pos = s.position.array;
       const col = s.color.array;
       const tint = [0, 0, 0];
       for (let r = 0; r < rows; r++) {
-        const band = Math.abs(r - (bands - 1));
-        this._bandTint(band, tint);
+        this._bandTint(r, tint);
         const girth = Math.hypot(outward[r * cols * 3], outward[r * cols * 3 + 2]); // calmer near the poles
         for (let i = 0; i < cols; i++) {
           const age = Math.min(i, cols - i);
           const fresh = 1 - age / (samples - 1);
-          const amp = this.smoothHist[band * samples + samples - 1 - age] * (0.25 + 0.75 * fresh);
+          const amp = this.smoothHist[r * samples + samples - 1 - age] * (0.25 + 0.75 * fresh);
           const reach = radius + amp * girth * cfg.peakHeight;
           const shine = 0.4 + 0.6 * Math.min(1, amp * 1.6);
           const k = (r * cols + i) * 3;
@@ -822,7 +852,7 @@
       s.lines.material.opacity = cfg.lineOpacity;
       s.fill.material.opacity = cfg.fillOpacity;
       s.halo.scale.setScalar(radius * 5);
-      s.halo.material.opacity = 0.35 + 0.35 * this.bass;
+      s.halo.material.opacity = 0.12 + 0.2 * this.bass;
       s.mask.material.color.setScalar(cfg.bgBrightness);
       // Lines dim toward the rim, where the globe curves away
       const distance = this.camera.position.length();
@@ -992,6 +1022,108 @@
       f.fill.material.opacity = cfg.fillOpacity;
     }
 
+    /* ======== Drops: spheres that fall when their band hits ======== */
+    /* Bass is on the left and treble on the right. The camera stays put so that
+       they always enter at the top of the frame and land at the bottom. */
+
+    _buildDrops() {
+      const balls = this._add(new THREE.InstancedMesh(
+        new THREE.SphereGeometry(1, 32, 20),
+        new THREE.MeshPhongMaterial({ shininess: 70, specular: 0x555555 }), MAX_DROPS), 2);
+      // Each ball lights a patch of floor as it comes down
+      const floorGlow = new THREE.PlaneGeometry(2, 2);
+      floorGlow.rotateX(-Math.PI / 2);
+      const pools = this._add(new THREE.InstancedMesh(floorGlow, new THREE.MeshBasicMaterial({
+        map: haloTexture(), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      }), MAX_DROPS), 1);
+      for (const mesh of [balls, pools]) {
+        mesh.setColorAt(0, new THREE.Color()); // creates the color buffer
+        mesh.count = 0;
+      }
+      this.drops = {
+        balls, pools, active: [],
+        low: new Float32Array(this.activeBands).fill(1),
+        rest: new Float32Array(this.activeBands),
+      };
+    }
+
+    // Called every step: a band drops a ball when it rises clearly above its last low
+    _releaseDrops() {
+      const { active, low, rest } = this.drops;
+      const needed = dropThreshold();
+      const topSlope = Math.tan((DROP_CAMERA.fov * Math.PI) / 360 - Math.atan(DROP_CAMERA.y / DROP_CAMERA.z));
+      for (let b = 0; b < this.activeBands; b++) {
+        const level = this.bandDisplay[b];
+        low[b] = Math.min(low[b], level);
+        rest[b]--;
+        const strength = level - low[b];
+        if (strength < needed || rest[b] > 0 || !this.receiving) continue;
+        low[b] = level;
+        rest[b] = this.stepRate * 0.18;
+        if (active.length === MAX_DROPS) active.shift();
+
+        const t = this.activeBands > 1 ? b / (this.activeBands - 1) : 0.5;
+        const tint = [0, 0, 0];
+        this._bandTint(b, tint);
+        const radius = cfg.dropSize * (0.3 + 0.5 * strength) * (1.3 - 0.75 * t)
+          * Math.min(1, Math.max(0.6, this.aspect / 2));
+        const z = (Math.random() - 0.5) * 5;
+        active.push({
+          // Lanes are a share of the width, so they follow the window size
+          lane: (t - 0.5) * 2 + ((Math.random() - 0.5) * 1.2) / this.activeBands,
+          y: DROP_CAMERA.y + (DROP_CAMERA.z - z) * topSlope + radius, // just above the frame
+          z, radius, speed: -DROP_ENTRY_SPEED, landed: 0, tint,
+        });
+      }
+    }
+
+    _updateDrops(dt) {
+      const s = this.drops;
+      const halfWidth = 6.3 * this.aspect;
+      const m = new THREE.Matrix4();
+      const color = new THREE.Color();
+      s.active = s.active.filter((d) => d.landed < DROP_LINGER);
+      s.active.forEach((d, i) => {
+        d.y += d.speed * dt - (cfg.dropGravity * dt * dt) / 2;
+        d.speed -= cfg.dropGravity * dt;
+        const floor = DROP_FLOOR + d.radius;
+        if (d.y < floor) {
+          d.y = floor;
+          d.speed = d.speed < -1 ? -d.speed * cfg.dropBounce : 0;
+          d.landed = d.landed || 1e-6;
+        }
+        if (d.landed) d.landed += dt;
+
+        // Shrinks away at the end of its time on the floor
+        const left = Math.min(1, (DROP_LINGER - d.landed) / 0.6);
+        const size = d.radius * Math.max(0, left * (2 - left));
+        const x = d.lane * halfWidth;
+        m.makeScale(size, size, size).setPosition(x, d.y - d.radius + size, d.z);
+        s.balls.setMatrixAt(i, m);
+        s.balls.setColorAt(i, color.setRGB(...d.tint));
+
+        const height = (d.y - floor) / 6;
+        const near = Math.max(0, 1 - height) ** 2 * left;
+        const spread = d.radius * (2.2 + 2.5 * Math.max(0, height));
+        m.makeScale(spread, 1, spread).setPosition(x, DROP_FLOOR, d.z);
+        s.pools.setMatrixAt(i, m);
+        s.pools.setColorAt(i, color.multiplyScalar(near * 0.6));
+      });
+      for (const mesh of [s.balls, s.pools]) {
+        mesh.count = s.active.length;
+        mesh.instanceMatrix.needsUpdate = true;
+        mesh.instanceColor.needsUpdate = true;
+      }
+    }
+
+    _frameDrops() {
+      this.camera.position.set(0, DROP_CAMERA.y, DROP_CAMERA.z);
+      this.camera.fov = DROP_CAMERA.fov;
+      this.camera.zoom = 1;
+      this.camera.updateProjectionMatrix();
+      this.camera.lookAt(0, 0, 0);
+    }
+
     /* ---- camera orbit ---- */
 
     _pickCamTarget() {
@@ -1005,6 +1137,7 @@
     }
 
     _updateCamera(dt) {
+      if (this.drops) return this._frameDrops();
       const cam = this.camCurrent;
       if (cfg.cameraAuto > 0.5 && cfg.cameraLock <= 0.5) {
         this.camHoldTimer -= dt;
@@ -1056,6 +1189,7 @@
       if (this.ridges) this._updateRidges();
       else if (this.flow) this._updateFlow();
       else if (this.nova) this._updateNova();
+      else if (this.drops) this._updateDrops(dt);
 
       if (now >= this.nextSync) {
         this.nextSync = now + 0.25;
@@ -1247,6 +1381,10 @@
     "s-flow-hist-window":     { key: "flowHistWindow" },
     "s-flow-hist-fade":       { key: "flowHistFade" },
     "s-flow-hist-blend":      { key: "flowHistBlend" },
+    "s-drop-amount":  { key: "dropAmount" },
+    "s-drop-size":    { key: "dropSize" },
+    "s-drop-gravity": { key: "dropGravity" },
+    "s-drop-bounce":  { key: "dropBounce" },
   };
 
   let rebuildTimer = null;
@@ -1309,11 +1447,16 @@
     {
       name: "Nova", mode: "nova",
       settings: {
-        palette: "#ffd3a1,#f59ab0,#a585f2,#5aa2f7",
         orbitRadius: 19, orbitHeight: 8, orbitSpeed: 0.05, fov: 40,
-        bands: 36, peakHeight: 1.25, chartSize: 16, histW: 180,
+        bands: 48, peakHeight: 1.25, chartSize: 16, histW: 180,
         smoothPasses: 20, fftSmooth: 0.94, decay: 0.94, avgRate: 0.004, floorFactor: 0.94,
         lineOpacity: 0.9, fillOpacity: 0.12,
+      },
+    },
+    {
+      name: "Drops", mode: "drops",
+      settings: {
+        bands: 24, fftSmooth: 0.6, decay: 0.85, avgRate: 0.01, peakDecay: 0.002, floorFactor: 0.9,
       },
     },
   ];
