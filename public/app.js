@@ -287,6 +287,7 @@
     clearRetry();
     if (!currentStation) return;
     hasPlayed = true;
+    silentSecs = 0;
     // Don't forgive earlier failures until the stream proves stable
     stableTimer = setTimeout(() => {
       retryCount = 0;
@@ -298,6 +299,32 @@
   audio.addEventListener("timeupdate", () => {
     clearTimeout(stallTimer);
   });
+
+  // Some stations stay online while sending nothing but silence, which looks
+  // the same as a broken player unless we say so.
+  const SILENCE_LIMIT = 8; // seconds
+  let silentSecs = 0;
+  setInterval(() => {
+    const analyser = window.__wsRadioAnalyser;
+    const listening =
+      currentStation && analyser && analyser.context.state === "running" &&
+      !connectionLost && !retryTimer && !audio.paused && audio.readyState >= 3;
+    if (!listening) {
+      silentSecs = 0;
+      return;
+    }
+    const samples = new Float32Array(analyser.fftSize);
+    analyser.getFloatTimeDomainData(samples);
+    if (samples.every((v) => Math.abs(v) < 1e-5)) {
+      silentSecs++;
+      if (silentSecs === SILENCE_LIMIT) {
+        npMeta.textContent = "This station is only sending silence right now";
+      }
+    } else {
+      if (silentSecs >= SILENCE_LIMIT) npMeta.textContent = stationMeta(currentStation);
+      silentSecs = 0;
+    }
+  }, 1000);
 
   function stopStation() {
     clearRetry();
