@@ -5,6 +5,7 @@ const http = require("http");
 const https = require("https");
 const net = require("net");
 const { pipeline } = require("stream");
+const { TitleStripper } = require("./stream-titles");
 
 const MAX_REDIRECTS = 5;
 const UPSTREAM_TIMEOUT_MS = 15000;
@@ -142,6 +143,7 @@ function createStreamProxy({
   clientKey = (req) => req.ip,
   maxActive = 12,
   maxPerMinute = 300, // HLS stations fetch a playlist and segments every few seconds
+  titles = null, // from createTitleHub
 } = {}) {
   const lookup = guardedLookup(isAllowedAddress);
   const limiter = createLimiter({ maxActive, maxPerMinute });
@@ -167,6 +169,7 @@ function createStreamProxy({
     const key = clientKey(req);
     if (!limiter.acquire(key)) return fail(429, "Too many requests");
 
+    const onTitle = titles && titles.open(req.query.id, res);
     let current = null;
     res.on("close", () => {
       limiter.release(key);
@@ -190,9 +193,12 @@ function createStreamProxy({
       const upstream = driver.get(parsed, {
         lookup,
         timeout: UPSTREAM_TIMEOUT_MS,
+        // Some large stations end their header lines wrongly, and Node refuses
+        // them otherwise. Everything they send is treated as untrusted anyway.
+        insecureHTTPParser: true,
         headers: {
           "User-Agent": "WaveStation/1.0",
-          "Icy-MetaData": "0",
+          "Icy-MetaData": onTitle ? "1" : "0",
           "Accept-Encoding": "identity",
         },
       });
@@ -235,7 +241,12 @@ function createStreamProxy({
         res.set("Content-Type", type);
         // On an upstream error this destroys the response, so the player sees a
         // dropped connection instead of a clean end.
-        pipeline(stream, res, () => {});
+        const interval = parseInt(headers["icy-metaint"], 10);
+        if (onTitle && interval > 0) {
+          pipeline(stream, new TitleStripper(interval, onTitle), res, () => {});
+        } else {
+          pipeline(stream, res, () => {});
+        }
       });
     };
 
@@ -262,4 +273,4 @@ function createStreamProxy({
   };
 }
 
-module.exports = { createStreamProxy, isPublicAddress, mediaType, rewritePlaylist };
+module.exports = { createLimiter, createStreamProxy, isPublicAddress, mediaType, rewritePlaylist };

@@ -401,7 +401,8 @@
     }
 
     resumeCtx() {
-      if (this.audioCtx && this.audioCtx.state === "suspended")
+      // iOS reports "interrupted" after a phone call
+      if (this.audioCtx && this.audioCtx.state !== "running")
         this.audioCtx.resume();
     }
 
@@ -1249,38 +1250,68 @@
   }
 
   if (fullscreenBtn && vizSection) {
-    fullscreenBtn.addEventListener("click", () => {
-      if (!document.fullscreenElement) {
-        vizSection.requestFullscreen().catch(() => {});
-        vizSection.classList.add("fullscreen");
-      } else {
-        document.exitFullscreen();
-        vizSection.classList.remove("fullscreen");
-      }
-    });
-    let fsIdleTimer = null;
     const FS_IDLE_MS = 10000;
+    let fsIdleTimer = null;
+    let wakeLock = null;
+    const isFull = () => vizSection.classList.contains("fullscreen");
 
-    function resetFsIdle() {
+    // iPhones can't make a page element fullscreen, so filling the window has to do
+    const setFull = (on) => {
+      vizSection.classList.toggle("fullscreen", on);
+      if (on && vizSection.requestFullscreen) vizSection.requestFullscreen().catch(() => {});
+      if (!on && document.fullscreenElement) document.exitFullscreen();
+      resetFsIdle();
+      keepAwake();
+      if (on) showTrack();
+    };
+
+    const resetFsIdle = () => {
       vizSection.classList.remove("fs-idle");
       clearTimeout(fsIdleTimer);
-      if (document.fullscreenElement) {
-        fsIdleTimer = setTimeout(() => vizSection.classList.add("fs-idle"), FS_IDLE_MS);
+      if (isFull()) fsIdleTimer = setTimeout(() => vizSection.classList.add("fs-idle"), FS_IDLE_MS);
+    };
+
+    // Keeps the screen on in fullscreen. The browser drops this whenever the page
+    // is hidden, so ask again on return.
+    const keepAwake = async () => {
+      if (!isFull() || document.hidden) {
+        if (wakeLock) wakeLock.release();
+        wakeLock = null;
+      } else if (navigator.wakeLock && (!wakeLock || wakeLock.released)) {
+        wakeLock = await navigator.wakeLock.request("screen").catch(() => null);
+        if (!isFull() && wakeLock) wakeLock.release();
       }
-    }
+    };
 
-    vizSection.addEventListener("mousemove", resetFsIdle);
-    vizSection.addEventListener("mousedown", resetFsIdle);
-
+    fullscreenBtn.addEventListener("click", () => setFull(!isFull()));
+    ["mousemove", "mousedown", "touchstart"].forEach((type) =>
+      vizSection.addEventListener(type, resetFsIdle, { passive: true }));
+    document.addEventListener("visibilitychange", keepAwake);
     document.addEventListener("fullscreenchange", () => {
-      if (!document.fullscreenElement) {
-        vizSection.classList.remove("fullscreen", "fs-idle");
-        clearTimeout(fsIdleTimer);
-      } else {
-        resetFsIdle();
-      }
+      if (!document.fullscreenElement && isFull()) setFull(false);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && isFull()) setFull(false);
     });
   }
+
+  /* ===== Song title in fullscreen ===== */
+
+  const trackEl = document.getElementById("viz-track");
+  let trackTimer = null;
+
+  function showTrack() {
+    if (!document.getElementById("viz-track-song").textContent) return;
+    trackEl.classList.add("show");
+    clearTimeout(trackTimer);
+    trackTimer = setTimeout(() => trackEl.classList.remove("show"), 7000);
+  }
+
+  document.addEventListener("ws-track", ({ detail: { song, station } }) => {
+    document.getElementById("viz-track-song").textContent = song || station;
+    document.getElementById("viz-track-station").textContent = song ? station : "";
+    showTrack();
+  });
 
   /* ===== System audio capture ===== */
 
@@ -1505,7 +1536,7 @@
 
   function markActiveTheme() {
     if (themeBtn) {
-      themeBtn.title = activeTheme < 0 ? "Switch Theme" : "Theme: " + BUILT_IN_THEMES[activeTheme].name;
+      themeBtn.title = activeTheme < 0 ? "Switch Theme (T)" : `Theme: ${BUILT_IN_THEMES[activeTheme].name} (T)`;
     }
     if (!themeList) return;
     [...themeList.children].forEach((chip, i) => {
@@ -1521,9 +1552,18 @@
     markActiveTheme();
   }
 
+  const THEME_STORAGE_KEY = "ws_theme";
+
+  function chooseTheme(index) {
+    applyTheme(index);
+    localStorage.setItem(THEME_STORAGE_KEY, BUILT_IN_THEMES[index].name);
+  }
+
+  window.__wsThemeName = () => (activeTheme < 0 ? "" : BUILT_IN_THEMES[activeTheme].name);
+
   if (themeBtn) {
     themeBtn.addEventListener("click", () => {
-      applyTheme((activeTheme + 1) % BUILT_IN_THEMES.length);
+      chooseTheme((activeTheme + 1) % BUILT_IN_THEMES.length);
       if (!themeToast) return;
       themeToast.textContent = BUILT_IN_THEMES[activeTheme].name;
       themeToast.classList.add("show");
@@ -1538,7 +1578,7 @@
       chip.type = "button";
       chip.className = "theme-chip";
       chip.textContent = theme.name;
-      chip.addEventListener("click", () => applyTheme(i));
+      chip.addEventListener("click", () => chooseTheme(i));
       themeList.appendChild(chip);
     });
   }
@@ -1701,7 +1741,9 @@
     });
   }
 
-  applyTheme(0);
+  // A link can name a theme; otherwise use the last one picked
+  const firstTheme = new URLSearchParams(location.search).get("theme") || localStorage.getItem(THEME_STORAGE_KEY) || "";
+  applyTheme(Math.max(0, BUILT_IN_THEMES.findIndex((t) => t.name.toLowerCase() === firstTheme.toLowerCase())));
 
   /* ===== Audio hook ===== */
 

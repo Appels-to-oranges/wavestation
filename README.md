@@ -8,6 +8,11 @@ Powered by the [Radio Browser](https://www.radio-browser.info/) community direct
 
 - Search stations by name or browse by genre
 - One-click playback with volume control
+- Live 3D visualizer with four themes
+- Song titles from stations that send them
+- Media keys, lock screen controls and a sleep timer
+- Links that open a station with a theme
+- Shortcuts: Space play/stop, M mute, T theme, F fullscreen
 - Save favorites (persisted in localStorage)
 - Mobile-friendly responsive design
 - No account required

@@ -1,6 +1,7 @@
 const express = require("express");
 const path = require("path");
-const { createStreamProxy } = require("./stream-proxy");
+const { createLimiter, createStreamProxy } = require("./stream-proxy");
+const { createTitleHub } = require("./stream-titles");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -17,10 +18,15 @@ app.use(express.static(path.join(__dirname, "public")));
 
 /* ===== Radio stream proxy ===== */
 
-app.get("/api/stream", createStreamProxy({
-  // Railway's edge sets X-Real-IP to the visitor's address.
-  clientKey: (req) => (IS_PROD && req.get("x-real-ip")) || req.ip,
-}));
+// Railway's edge sets X-Real-IP to the visitor's address.
+const clientKey = (req) => (IS_PROD && req.get("x-real-ip")) || req.ip;
+const titles = createTitleHub({
+  clientKey,
+  limiter: createLimiter({ maxActive: 12, maxPerMinute: 120 }),
+});
+
+app.get("/api/stream", createStreamProxy({ clientKey, titles }));
+app.get("/api/titles", titles.handler);
 
 app.use((_req, res) => {
   res.status(404).sendFile(path.join(__dirname, "public", "404.html"));
