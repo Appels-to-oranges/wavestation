@@ -274,6 +274,24 @@ body {
 }
 .theme-toast.show { opacity: 1; }
 
+/* Song title, only in fullscreen */
+.viz-track {
+  position: absolute;
+  left: 2rem;
+  right: 2rem;
+  bottom: 2rem;
+  z-index: 2;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.8s ease, transform 0.8s ease;
+  pointer-events: none;
+}
+.fullscreen .viz-track.show { opacity: 1; transform: none; }
+.viz-track-song { font-size: 1.5rem; font-weight: 600; color: rgba(255,255,255,0.92); }
+.viz-track-station { margin-top: 0.2rem; font-size: 0.9rem; color: rgba(255,255,255,0.55); }
+.inverted .viz-track-song { color: rgba(0,0,0,0.85); }
+.inverted .viz-track-station { color: rgba(0,0,0,0.55); }
+
 /* Presets */
 .preset-save-row {
   display: flex;
@@ -481,6 +499,8 @@ body {
   text-overflow: ellipsis;
 }
 
+.np-meta.is-song { font-size: 0.75rem; color: var(--text); opacity: 0.8; }
+
 .np-controls { display: flex; align-items: center; gap: 0.4rem; }
 
 .np-btn {
@@ -498,6 +518,9 @@ body {
 }
 .np-btn:hover { background: var(--accent-dim); color: var(--text); }
 
+.np-btn .icon-play, .np-btn.is-stopped .icon-stop { display: none; }
+.np-btn.is-stopped .icon-play { display: block; }
+
 .np-right { display: flex; align-items: center; gap: 0.5rem; }
 
 .volume-slider { width: 80px; accent-color: var(--accent); cursor: pointer; }
@@ -511,7 +534,8 @@ body {
   padding: 4px;
   transition: color var(--transition);
 }
-.mute-btn:hover { color: var(--text); }
+.mute-btn:hover, .sleep-btn.is-on { color: var(--text); }
+.sleep-btn { gap: 0.25rem; font-size: 0.7rem; font-variant-numeric: tabular-nums; }
 
 /* ===== Search ===== */
 .search-bar {
@@ -785,7 +809,19 @@ body {
 @media (max-width: 480px) {
   .visualizer-section { height: clamp(240px, 42vh, 420px); }
   .brand-name { font-size: 0.78rem; }
-  .np-right .volume-slider { width: 60px; }
+  /* Phones have volume buttons, and the song title needs the room */
+  .np-right .volume-slider { display: none; }
+  .np-right { gap: 0.2rem; }
+  .np-meta.is-song {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    font-size: 0.7rem;
+    line-height: 1.25;
+  }
+  .viz-track { left: 1.25rem; right: 1.25rem; }
+  .viz-track-song { font-size: 1.15rem; }
   .station-card { padding: 0.5rem 0.6rem; gap: 0.5rem; }
   .station-icon, .station-icon-placeholder { width: 34px; height: 34px; }
 }
