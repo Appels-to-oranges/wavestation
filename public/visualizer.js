@@ -44,21 +44,8 @@
     palette: "", // comma-separated hex colors, bass to treble; empty = rainbow by frequency
     envelopeSteep: 1.0,
 
-    // Set by themes, without a slider
-    shape: "plane",        // plane, ring or sphere
-    fillStyle: "curtain",  // curtain hangs from each line, sheet spans between them
-    colorBy: "band",       // band, or height to run the palette from quiet to loud
-    occlude: 0,            // 1 = nearer lines hide the ones behind
-    grid: 0,               // join the lines every this many samples; 0 = off
-    glow: 0,               // 1 = overlapping colors add up to brighter ones
-    edgeFade: 0.08,        // share of the history that tapers off at each end
-    pulse: 0,              // how much bass pushes the camera in
-    sun: 0,                // 1 = striped sun on the horizon
-
     minDb: -80,
     maxDb: 0,
-
-    audioDelay: 0.10,
 
     waveFlowStrength: 0,
     waveFlowFreq: 0.15,
@@ -90,11 +77,13 @@
 
   const FFT_SIZE = 4096;
   const BIN_COUNT = FFT_SIZE / 2;
-  const STEPS_PER_SEC = 60; // rates in the settings are per step
+  const EDGE_FADE = 0.08; // share of the history that tapers off at each end of a ridge
   const MAX_PIXELS = 2600000; // keeps large and high-density screens smooth
 
-  // The two ways of drawing; built-in themes are looks built on top of them
-  const THEMES = ["wavestation", "perlinstation"];
+  // The ways of drawing, and how many simulation steps each runs a second. Rates
+  // in the settings are per step, so a higher number moves and reacts faster.
+  const STEP_RATES = { wavestation: 240, perlinstation: 60, nova: 60 };
+  const THEMES = Object.keys(STEP_RATES);
   let currentTheme = 0;
 
   /* ===== Simplex 3D noise ===== */
@@ -172,17 +161,38 @@
   /* ===== Helpers ===== */
 
   // Repeated 1-2-1 averaging, which approaches a Gaussian blur. Works in place on
-  // `count` values, `stride` apart; the end values stay put.
-  function smoothPasses(arr, start, stride, count, passes) {
+  // `count` values, `stride` apart. The end values stay put unless `soft`.
+  function smoothPasses(arr, start, stride, count, passes, soft) {
     const end = start + (count - 1) * stride;
     for (let p = 0; p < passes; p++) {
       let prev = arr[start];
+      if (soft) arr[start] = (prev + arr[start + stride]) / 2;
       for (let i = start + stride; i < end; i += stride) {
         const cur = arr[i];
         arr[i] = cur * 0.5 + (prev + arr[i + stride]) * 0.25;
         prev = cur;
       }
+      if (soft) arr[end] = (prev + arr[end]) / 2;
     }
+  }
+
+  // Follows one band's level: tracks its average and ceiling, then moves the
+  // drawn height toward where the level sits between them.
+  function followBand(s, b, raw, avgRate, peakDecay) {
+    s.bandAvg[b] += (raw - s.bandAvg[b]) * avgRate;
+    if (raw > s.bandPeak[b]) s.bandPeak[b] = raw;
+    else s.bandPeak[b] += (raw - s.bandPeak[b]) * peakDecay;
+
+    const floor = s.bandAvg[b] * cfg.floorFactor;
+    const range = Math.max(s.bandPeak[b] - floor, 0.01);
+    const norm = Math.min(1, Math.max(0, (raw - floor) / range));
+    // Rise fast, fall at the decay rate, and settle on the level itself
+    s.bandDisplay[b] = approach(s.bandDisplay[b], norm, 1 - cfg.decay);
+    return norm;
+  }
+
+  function approach(value, target, release) {
+    return value + (target - value) * (target > value ? 0.4 : release);
   }
 
   function dynamicAttribute(vertices) {
@@ -197,25 +207,21 @@
     return geo;
   }
 
-  // Stands behind the far edge, facing a camera locked at 90 degrees
-  function makeSun(half) {
-    const sun = new THREE.Mesh(
-      new THREE.CircleGeometry(half * 0.5, 64),
-      new THREE.ShaderMaterial({
-        side: THREE.DoubleSide,
-        vertexShader: `varying vec2 vUv;
-          void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
-        fragmentShader: `varying vec2 vUv;
-          void main() {
-            float gap = (0.82 - vUv.y) * 0.75;
-            if (gap > 0.0 && fract(vUv.y * 14.0) < gap + 0.12) discard;
-            gl_FragColor = vec4(mix(vec3(1.0, 0.13, 0.48), vec3(1.0, 0.82, 0.3), vUv.y), 1.0);
-          }`,
-      })
-    );
-    sun.position.set(-half * 1.9, half * 0.3, 0);
-    sun.rotation.y = Math.PI / 2;
-    return sun;
+  // A soft round glow that always faces the camera
+  function makeHalo() {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 256;
+    const ctx = canvas.getContext("2d");
+    const glow = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+    for (let i = 0; i <= 10; i++) {
+      glow.addColorStop(i / 10, `rgba(255, 255, 255, ${(1 - i / 10) ** 2})`);
+    }
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, 256, 256);
+    return new THREE.Sprite(new THREE.SpriteMaterial({
+      map: new THREE.CanvasTexture(canvas), transparent: true, depthWrite: false, depthTest: false,
+      blending: THREE.AdditiveBlending,
+    }));
   }
 
   /* ===== Hz → nm → RGB ===== */
@@ -283,6 +289,8 @@
       this.bass = 0;
       this.time = 0;
       this.pending = 0; // simulation steps owed
+      this.nextSync = 0;
+      this.fadeEnds = 0;
       this.lastTime = performance.now() / 1000;
 
       this.camCurrent = {
@@ -326,7 +334,7 @@
     connectAudio(el) {
       if (this.radioAnalyser) {
         // Starting a capture quiets the radio; playing a station brings it back
-        this.radioAnalyser.connect(this.delayNode);
+        this.radioAnalyser.connect(this.radioOut);
         return;
       }
       try {
@@ -338,12 +346,17 @@
         analyser.fftSize = FFT_SIZE;
         analyser.smoothingTimeConstant = 0;
         src.connect(analyser);
-        this.delayNode = this.audioCtx.createDelay(1.0);
-        this.delayNode.delayTime.value = cfg.audioDelay;
-        analyser.connect(this.delayNode);
         const output = this.audioCtx.createGain();
         output.gain.value = el.volume;
-        this.delayNode.connect(output);
+        this.radioOut = this.audioCtx.createGain();
+        analyser.connect(this.radioOut);
+        this.delayLines = [1, 0].map((level) => {
+          const delay = this.audioCtx.createDelay(1);
+          const gain = this.audioCtx.createGain();
+          gain.gain.value = level;
+          this.radioOut.connect(delay).connect(gain).connect(output);
+          return { delay, gain };
+        });
         output.connect(this.audioCtx.destination);
         this.radioAnalyser = analyser;
         if (!this._isCapture) this._showAnalyser(analyser);
@@ -373,7 +386,7 @@
         this._buildBandMap(this.audioCtx.sampleRate);
 
         if (this.radioAnalyser) {
-          try { this.radioAnalyser.disconnect(this.delayNode); } catch {}
+          try { this.radioAnalyser.disconnect(this.radioOut); } catch {}
         }
 
         this._captureAnalyser = this.audioCtx.createAnalyser();
@@ -420,7 +433,67 @@
 
       this._isCapture = false;
       this._showAnalyser(this.radioAnalyser);
-      if (this.radioAnalyser) this.radioAnalyser.connect(this.delayNode);
+      if (this.radioAnalyser) this.radioAnalyser.connect(this.radioOut);
+    }
+
+    /* ---- sync ---- */
+
+    // Smoothing makes the picture trail the sound, so hold the sound back by the
+    // same amount, less whatever the speakers or headphones already add.
+    _syncAudio() {
+      if (!this.delayLines) return;
+      const key = [currentTheme, cfg.histW, cfg.fftSmooth, cfg.decay, cfg.avgRate, cfg.peakDecay,
+        cfg.floorFactor, cfg.minDb, cfg.maxDb].join();
+      if (key !== this.lagKey) {
+        this.lagKey = key;
+        this.lag = this._measureLag();
+      }
+      const ctx = this.audioCtx;
+      const wanted = Math.min(0.6, Math.max(0, this.lag - (ctx.outputLatency || ctx.baseLatency || 0)));
+      const [current, spare] = this.delayLines;
+      const now = ctx.currentTime;
+      if (Math.abs(wanted - current.delay.delayTime.value) < 0.015 || now < this.fadeEnds) return;
+
+      // Changing a delay in use bends the pitch, so fade over to the other one
+      this.fadeEnds = now + 0.15;
+      spare.delay.delayTime.value = wanted;
+      for (const [line, from] of [[current, 1], [spare, 0]]) {
+        line.gain.gain.setValueAtTime(from, now);
+        line.gain.gain.linearRampToValueAtTime(1 - from, now + 0.1);
+      }
+      this.delayLines = [spare, current];
+    }
+
+    // Seconds from a sound to its peak on screen, found by running a steady beat
+    // through the same steps as the music and seeing how far the result shifts.
+    _measureLag() {
+      const beat = Math.round(this.stepRate / 2);
+      const total = beat * 40;
+      const input = new Float32Array(total);
+      const output = new Float32Array(total);
+      const band = { bandAvg: [0], bandPeak: [0], bandDisplay: [0] };
+      let smoothed = 0;
+      for (let i = 0; i < total; i++) {
+        input[i] = 0.01 + 0.1 * Math.exp((-(i % beat) / this.stepRate) * 8);
+        smoothed = input[i] + (smoothed - input[i]) * Math.min(cfg.fftSmooth, i / (i + 1));
+        const level = (20 * Math.log10(smoothed) - cfg.minDb) / Math.max(1, cfg.maxDb - cfg.minDb);
+        followBand(band, 0, Math.min(1, Math.max(0, level)), Math.max(cfg.avgRate, 1 / (i + 1)), cfg.peakDecay);
+        output[i] = band.bandDisplay[0];
+      }
+      let steps = 0;
+      let best = -1;
+      for (let shift = 0; shift < beat; shift++) {
+        let match = 0;
+        for (let i = total - beat * 2; i < total - beat; i++) match += input[i] * output[i + shift];
+        if (match > best) {
+          best = match;
+          steps = shift;
+        }
+      }
+      // Ridges also rise gradually as they enter at the edge of the chart
+      if (THEMES[currentTheme] === "wavestation") steps += (cfg.histW * EDGE_FADE) / 2;
+      const fftWindow = FFT_SIZE / 2 / this.sampleRate;
+      return steps / this.stepRate + fftWindow;
     }
 
     /* ---- frequency ---- */
@@ -429,8 +502,6 @@
     // _updateHistory at a fixed rate, so the analyser's own is turned off.
     _readSpectrum() {
       if (this.analyser && (this._isCapture || this.isPlaying)) {
-        if (this.delayNode && this.delayNode.delayTime.value !== cfg.audioDelay)
-          this.delayNode.delayTime.value = cfg.audioDelay;
         this.analyser.getFloatFrequencyData(this.rawData);
         const toLinear = Math.LN10 / 20;
         for (let i = 0; i < BIN_COUNT; i++) this.magnitude[i] = Math.exp(this.rawData[i] * toLinear);
@@ -448,8 +519,8 @@
 
     /* ---- history ---- */
 
-    // One simulation step. Always runs STEPS_PER_SEC times a second, so motion
-    // looks the same on 60 Hz and 144 Hz screens.
+    // One simulation step. Steps run at a set rate instead of once per frame, so
+    // motion looks the same on every screen.
     _updateHistory() {
       const { smoothed, levels, magnitude } = this;
       // While young, use a running mean so levels settle quickly
@@ -467,27 +538,16 @@
       }
 
       const avgRate = Math.max(cfg.avgRate, 1 - warmup);
-      const peakDecay = this.age < STEPS_PER_SEC * 2 ? Math.max(cfg.peakDecay, 0.02) : cfg.peakDecay;
+      const peakDecay = this.age < this.stepRate * 2 ? Math.max(cfg.peakDecay, 0.02) : cfg.peakDecay;
 
       for (let b = 0; b < this.activeBands; b++) {
         const raw = this._bandLevel(b);
 
-        this.bandAvg[b] += (raw - this.bandAvg[b]) * avgRate;
-        if (raw > this.bandPeak[b]) this.bandPeak[b] = raw;
-        else this.bandPeak[b] += (raw - this.bandPeak[b]) * peakDecay;
-
         // Leave headroom at first, or every early sound counts as the loudest yet
-        if (this.age < STEPS_PER_SEC) this.bandPeak[b] = Math.max(this.bandPeak[b], raw + 0.08);
+        if (this.age < this.stepRate) this.bandPeak[b] = Math.max(this.bandPeak[b], raw + 0.08);
 
-        const floor = this.bandAvg[b] * cfg.floorFactor;
-        const range = Math.max(this.bandPeak[b] - floor, 0.03);
-        const norm = Math.min(1, Math.max(0, (raw - floor) / range));
-
-        // Rise fast, fall at the decay rate, and settle on the level itself
-        const follow = (value, release) =>
-          value + (norm - value) * (norm > value ? 0.4 : release);
-        this.bandDisplay[b] = follow(this.bandDisplay[b], 1 - cfg.decay);
-        this.bandColorAmp[b] = follow(this.bandColorAmp[b], cfg.colorDecay);
+        const norm = followBand(this, b, raw, avgRate, peakDecay);
+        this.bandColorAmp[b] = approach(this.bandColorAmp[b], norm, cfg.colorDecay);
 
         this.history[b * this.histW + this.writeCol] = this.bandDisplay[b];
       }
@@ -518,7 +578,8 @@
       return sum / (hi - lo);
     }
 
-    // Unrolls each band's history oldest to newest, faded at both ends and smoothed
+    // Unrolls each band's history oldest to newest and smooths it. A fade tapers
+    // both ends off to zero.
     _smoothHistory(fadeLen) {
       const cols = this.histW;
       const out = this.smoothHist;
@@ -533,7 +594,7 @@
           }
           out[start + i] = v;
         }
-        smoothPasses(out, start, 1, cols, cfg.smoothPasses);
+        smoothPasses(out, start, 1, cols, cfg.smoothPasses, !fadeLen);
       }
     }
 
@@ -545,8 +606,10 @@
         this._allocBands();
         this._buildBandMap(this.sampleRate);
       }
-      if (THEMES[currentTheme] === "wavestation") this._buildSurface();
-      else this._buildFlow();
+      this.stepRate = STEP_RATES[THEMES[currentTheme]];
+      this.bandColors = Array.from({ length: cfg.bands }, (_, b) => bandColorAt(cfg.bands > 1 ? b / (cfg.bands - 1) : 0.5));
+      const build = { wavestation: "_buildRidges", perlinstation: "_buildFlow", nova: "_buildNova" };
+      this[build[THEMES[currentTheme]]]();
     }
 
     _allocBands() {
@@ -566,11 +629,14 @@
       this.objects.forEach((obj) => {
         this.scene.remove(obj);
         obj.geometry.dispose();
+        if (obj.material.map) obj.material.map.dispose();
         obj.material.dispose();
       });
       this.objects = [];
-      this.surface = null;
+      this.scene.fog = null;
+      this.ridges = null;
       this.flow = null;
+      this.nova = null;
     }
 
     _add(obj, renderOrder) {
@@ -585,14 +651,12 @@
       return new THREE.MeshBasicMaterial({
         vertexColors: true, transparent: true, opacity: cfg.fillOpacity,
         side: THREE.DoubleSide, depthWrite: false,
-        blending: cfg.glow ? THREE.AdditiveBlending : THREE.NormalBlending,
       });
     }
 
     _lineMaterial() {
       return new THREE.LineBasicMaterial({
         vertexColors: true, transparent: true, opacity: cfg.lineOpacity, depthWrite: false,
-        blending: cfg.glow ? THREE.AdditiveBlending : THREE.NormalBlending,
       });
     }
 
@@ -606,148 +670,65 @@
       out[2] = base + (c.b - base) * blend;
     }
 
-    /* ======== Surface: one line per band, drawn along its history ======== */
-    /* Every vertex has a resting point and a direction that sound pushes it in,
-       so a new shape only needs those two. */
+    /* ======== Ridges: one line per band, drawn along its history ======== */
 
-    _buildSurface() {
+    _buildRidges() {
       const cols = this.histW;
       const bands = this.activeBands;
-      const sphere = cfg.shape === "sphere";
-      // A sphere has bass at the equator and mirrors up to treble at both poles
-      const rows = sphere ? bands * 2 - 1 : bands;
-      const rowBand = Array.from({ length: rows }, (_, r) => (sphere ? Math.abs(r - (bands - 1)) : r));
-      const count = rows * cols;
-      const rest = new Float32Array(count * 3);
-      const push = new Float32Array(count * 3);
-      const half = cfg.chartSize / 2;
-
-      for (let r = 0; r < rows; r++) {
-        const t = rows > 1 ? r / (rows - 1) : 0.5;
-        for (let i = 0; i < cols; i++) {
-          const k = (r * cols + i) * 3;
-          const u = i / (cols - 1);
-          const turn = u * Math.PI * 2;
-          if (sphere) {
-            const lat = Math.PI * (0.04 + 0.92 * t);
-            push[k] = Math.sin(lat) * Math.cos(turn);
-            push[k + 1] = Math.cos(lat);
-            push[k + 2] = Math.sin(lat) * Math.sin(turn);
-            for (let a = 0; a < 3; a++) {
-              rest[k + a] = push[k + a] * half * 0.55;
-              push[k + a] *= 0.25 + 0.75 * Math.sin(lat); // calmer where the lines bunch up
-            }
-          } else if (cfg.shape === "ring") {
-            const radius = half * (0.25 + 0.75 * t * cfg.lineSpacing);
-            rest[k] = Math.cos(turn) * radius;
-            rest[k + 2] = Math.sin(turn) * radius;
-            push[k + 1] = 1;
-          } else {
-            rest[k] = (u - 0.5) * cfg.chartSize;
-            rest[k + 2] = (t - 0.5) * cfg.chartSize * cfg.lineSpacing;
-            push[k + 1] = 1;
-          }
-        }
-      }
-
-      const position = dynamicAttribute(count);
-      const color = dynamicAttribute(count);
-
+      const position = dynamicAttribute(bands * cols);
+      const color = dynamicAttribute(bands * cols);
+      const fillPosition = dynamicAttribute(bands * cols * 2);
+      const fillColor = dynamicAttribute(bands * cols * 2);
       const lineIndex = [];
-      for (let r = 0; r < rows; r++) {
-        for (let i = 0; i < cols - 1; i++) lineIndex.push(r * cols + i, r * cols + i + 1);
-        if (cfg.grid && r < rows - 1) {
-          for (let i = 0; i < cols; i += cfg.grid) lineIndex.push(r * cols + i, (r + 1) * cols + i);
-        }
-      }
-      const lines = this._add(
-        new THREE.LineSegments(makeGeometry(position, color, lineIndex), this._lineMaterial()), 2);
-
-      // The fill either hangs from each line like a curtain or spans between lines
-      const sheet = cfg.fillStyle === "sheet";
-      const fillPosition = sheet ? position : dynamicAttribute(count * 2);
-      const fillColor = sheet ? color : dynamicAttribute(count * 2);
       const fillIndex = [];
-      const quad = (a, b, c, d) => fillIndex.push(a, b, c, b, d, c);
-      for (let r = 0; r < (sheet ? rows - 1 : rows); r++) {
+      for (let b = 0; b < bands; b++) {
         for (let i = 0; i < cols - 1; i++) {
-          const v = r * cols + i;
-          if (sheet) quad(v, v + cols, v + 1, v + cols + 1);
-          else quad(v * 2, v * 2 + 1, v * 2 + 2, v * 2 + 3);
+          const v = b * cols + i;
+          lineIndex.push(v, v + 1);
+          fillIndex.push(v * 2, v * 2 + 1, v * 2 + 2, v * 2 + 1, v * 2 + 3, v * 2 + 2);
         }
       }
       const fill = this._add(
         new THREE.Mesh(makeGeometry(fillPosition, fillColor, fillIndex), this._fillMaterial()), 1);
-
-      // Painted in the background color, this hides whatever is behind it
-      let mask = null;
-      if (cfg.occlude) {
-        mask = this._add(new THREE.Mesh(
-          makeGeometry(fillPosition, null, fillIndex),
-          new THREE.MeshBasicMaterial({
-            side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2,
-          })), 0);
-      }
-
-      if (cfg.sun) this._add(makeSun(half), 0);
-
-      this.surface = { rows, rowBand, rest, push, position, color, fillPosition, fillColor, sheet, lines, fill, mask };
-      this.bandColors = Array.from({ length: bands }, (_, b) => bandColorAt(bands > 1 ? b / (bands - 1) : 0.5));
-      this.heightColors = Array.from({ length: 64 }, (_, i) => bandColorAt(i / 63));
+      const lines = this._add(
+        new THREE.LineSegments(makeGeometry(position, color, lineIndex), this._lineMaterial()), 2);
+      this.ridges = { position, color, fillPosition, fillColor, lines, fill };
     }
 
-    _updateSurface() {
-      const s = this.surface;
+    _updateRidges() {
+      const s = this.ridges;
       const cols = this.histW;
-      this._smoothHistory(Math.max(1, Math.floor(cols * cfg.edgeFade)));
+      const bands = this.activeBands;
+      this._smoothHistory(Math.max(1, Math.floor(cols * EDGE_FADE)));
 
       const pos = s.position.array;
       const col = s.color.array;
       const fillPos = s.fillPosition.array;
       const fillCol = s.fillColor.array;
-      const byHeight = cfg.colorBy === "height";
       const tint = [0, 0, 0];
       const flow = cfg.waveFlowStrength;
       const freq = cfg.waveFlowFreq;
       const flowT = this.time * cfg.waveFlowSpeed;
 
-      for (let r = 0; r < s.rows; r++) {
-        const band = s.rowBand[r];
-        this._bandTint(band, tint);
+      for (let b = 0; b < bands; b++) {
+        this._bandTint(b, tint);
+        const restZ = ((bands > 1 ? b / (bands - 1) : 0.5) - 0.5) * cfg.chartSize * cfg.lineSpacing;
         for (let i = 0; i < cols; i++) {
-          const v = r * cols + i;
+          const v = b * cols + i;
           const k = v * 3;
-          const amp = Math.max(0, this.smoothHist[band * cols + i]);
-          const h = amp * cfg.peakHeight;
-
-          let bx = s.rest[k];
-          const by = s.rest[k + 1];
-          let bz = s.rest[k + 2];
+          const f = v * 6;
+          let x = (i / (cols - 1) - 0.5) * cfg.chartSize;
+          let z = restZ;
           if (flow > 0) {
-            const nx = bx * freq;
-            const nz = bz * freq;
-            bx += simplex3(nx, nz, flowT) * flow;
-            bz += simplex3(nx + 100, nz + 100, flowT) * flow;
+            const nx = x * freq;
+            const nz = z * freq;
+            x += simplex3(nx, nz, flowT) * flow;
+            z += simplex3(nx + 100, nz + 100, flowT) * flow;
           }
-          pos[k] = bx + s.push[k] * h;
-          pos[k + 1] = by + s.push[k + 1] * h;
-          pos[k + 2] = bz + s.push[k + 2] * h;
-
-          if (byHeight) {
-            const c = this.heightColors[Math.min(63, Math.floor(amp * 64))];
-            col[k] = c.r; col[k + 1] = c.g; col[k + 2] = c.b;
-          } else {
-            col[k] = tint[0]; col[k + 1] = tint[1]; col[k + 2] = tint[2];
-          }
-
-          if (!s.sheet) {
-            const f = v * 6;
-            for (let a = 0; a < 3; a++) {
-              fillPos[f + a] = pos[k + a];
-              fillCol[f + a] = fillCol[f + 3 + a] = col[k + a];
-            }
-            fillPos[f + 3] = bx; fillPos[f + 4] = by; fillPos[f + 5] = bz;
-          }
+          pos[k] = fillPos[f] = fillPos[f + 3] = x;
+          pos[k + 1] = fillPos[f + 1] = Math.max(0, this.smoothHist[v]) * cfg.peakHeight;
+          pos[k + 2] = fillPos[f + 2] = fillPos[f + 5] = z;
+          for (let a = 0; a < 3; a++) col[k + a] = fillCol[f + a] = fillCol[f + 3 + a] = tint[a];
         }
       }
 
@@ -755,7 +736,99 @@
       s.fillPosition.needsUpdate = s.fillColor.needsUpdate = true;
       s.lines.material.opacity = cfg.lineOpacity;
       s.fill.material.opacity = cfg.fillOpacity;
-      if (s.mask) s.mask.material.color.setRGB(cfg.bgBrightness, cfg.bgBrightness, cfg.bgBrightness);
+    }
+
+    /* ======== Nova: a calm globe with ripples crossing it ======== */
+    /* Each ring is a band, bass at the equator and treble at both poles. Sound
+       appears along one meridian and drifts around both sides, fading as it goes. */
+
+    _buildNova() {
+      const bands = this.activeBands;
+      const rows = bands * 2 - 1;
+      const cols = this.histW * 2 - 2; // out along the history and back again
+      const count = rows * cols;
+      const outward = new Float32Array(count * 3);
+      for (let r = 0; r < rows; r++) {
+        const lat = Math.PI * (0.03 + 0.94 * (rows > 1 ? r / (rows - 1) : 0.5));
+        for (let i = 0; i < cols; i++) {
+          const k = (r * cols + i) * 3;
+          const turn = (i / cols) * Math.PI * 2;
+          outward[k] = Math.sin(lat) * Math.cos(turn);
+          outward[k + 1] = Math.cos(lat);
+          outward[k + 2] = Math.sin(lat) * Math.sin(turn);
+        }
+      }
+
+      const position = dynamicAttribute(count);
+      const color = dynamicAttribute(count);
+      const lineIndex = [];
+      const fillIndex = [];
+      for (let r = 0; r < rows; r++) {
+        for (let i = 0; i < cols; i++) {
+          const v = r * cols + i;
+          const next = r * cols + ((i + 1) % cols);
+          lineIndex.push(v, next);
+          if (r < rows - 1) fillIndex.push(v, v + cols, next, v + cols, next + cols, next);
+        }
+      }
+
+      const halo = this._add(makeHalo(), 0);
+      halo.material.color.copy(bandColorAt(0.5));
+      // Painted in the background color, this hides the far side of the globe
+      const mask = this._add(new THREE.Mesh(
+        makeGeometry(position, null, fillIndex),
+        new THREE.MeshBasicMaterial({
+          side: THREE.DoubleSide, fog: false,
+          polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2,
+        })), 1);
+      const fill = this._add(new THREE.Mesh(makeGeometry(position, color, fillIndex), this._fillMaterial()), 2);
+      const lines = this._add(new THREE.LineSegments(makeGeometry(position, color, lineIndex), this._lineMaterial()), 3);
+      this.scene.fog = new THREE.Fog(0, 1, 2);
+      this.nova = { rows, cols, outward, position, color, halo, mask, fill, lines };
+    }
+
+    _updateNova() {
+      const s = this.nova;
+      const bands = this.activeBands;
+      const samples = this.histW;
+      const { rows, cols, outward } = s;
+      this._smoothHistory(0);
+      // Blend neighboring bands too, so the surface swells instead of splitting
+      for (let i = 0; i < samples; i++) smoothPasses(this.smoothHist, i, samples, bands, 20, true);
+
+      const radius = cfg.chartSize * 0.3 * (1 + 0.05 * this.bass);
+      const pos = s.position.array;
+      const col = s.color.array;
+      const tint = [0, 0, 0];
+      for (let r = 0; r < rows; r++) {
+        const band = Math.abs(r - (bands - 1));
+        this._bandTint(band, tint);
+        const girth = Math.hypot(outward[r * cols * 3], outward[r * cols * 3 + 2]); // calmer near the poles
+        for (let i = 0; i < cols; i++) {
+          const age = Math.min(i, cols - i);
+          const fresh = 1 - age / (samples - 1);
+          const amp = this.smoothHist[band * samples + samples - 1 - age] * (0.25 + 0.75 * fresh);
+          const reach = radius + amp * girth * cfg.peakHeight;
+          const shine = 0.4 + 0.6 * Math.min(1, amp * 1.6);
+          const k = (r * cols + i) * 3;
+          for (let a = 0; a < 3; a++) {
+            pos[k + a] = outward[k + a] * reach;
+            col[k + a] = tint[a] * shine;
+          }
+        }
+      }
+
+      s.position.needsUpdate = s.color.needsUpdate = true;
+      s.lines.material.opacity = cfg.lineOpacity;
+      s.fill.material.opacity = cfg.fillOpacity;
+      s.halo.scale.setScalar(radius * 5);
+      s.halo.material.opacity = 0.35 + 0.35 * this.bass;
+      s.mask.material.color.setScalar(cfg.bgBrightness);
+      // Lines dim toward the rim, where the globe curves away
+      const distance = this.camera.position.length();
+      this.scene.fog.color.setScalar(cfg.bgBrightness);
+      this.scene.fog.near = distance - radius * 1.1;
+      this.scene.fog.far = distance + radius * 0.5;
     }
 
     /* ======== Flow: many streamlines per band through a noise field ======== */
@@ -804,7 +877,6 @@
         new THREE.LineSegments(makeGeometry(position, color, lineIndex), this._lineMaterial()), 2);
 
       this.flow = { streams, steps, position, color, fillPosition, fillColor, fill, lines, field: null };
-      this.bandColors = Array.from({ length: bands }, (_, b) => bandColorAt(bands > 1 ? b / (bands - 1) : 0.5));
     }
 
     // The noise varies slowly across the plane, so compute it on a grid and read
@@ -962,11 +1034,10 @@
       this.camera.fov = cam.fov;
       // Field of view is vertical, so widen the picture to match the canvas:
       // fill wide screens, and keep the sides in frame on tall ones
-      let fit = this.aspect > 2 ? Math.min(this.aspect / 2, 1.5) : Math.min(this.aspect / 1.4, 1);
-      if (cfg.sun) fit = Math.max(fit, 1); // a landscape should run off the sides
-      this.camera.zoom = fit * (1 + cfg.pulse * this.bass);
+      const widest = this.nova ? 1 : 1.5; // a sphere is as tall as it is wide
+      this.camera.zoom = this.aspect > 2 ? Math.min(this.aspect / 2, widest) : Math.min(this.aspect / 1.4, 1);
       this.camera.updateProjectionMatrix();
-      this.camera.lookAt(0, 0.3, 0);
+      this.camera.lookAt(0, this.nova ? 0 : 0.3, 0);
     }
 
     /* ---- loop ---- */
@@ -979,11 +1050,17 @@
       this.time += dt;
 
       this._readSpectrum();
-      this.pending += dt * STEPS_PER_SEC;
+      this.pending += dt * this.stepRate;
       for (; this.pending >= 1; this.pending--) this._updateHistory();
 
-      if (this.surface) this._updateSurface();
+      if (this.ridges) this._updateRidges();
       else if (this.flow) this._updateFlow();
+      else if (this.nova) this._updateNova();
+
+      if (now >= this.nextSync) {
+        this.nextSync = now + 0.25;
+        this._syncAudio();
+      }
 
       this._updateCamera(dt);
 
@@ -1007,15 +1084,22 @@
   window.__vizCfg = cfg;
   window.__vizRebuild = () => viz.rebuildCurrentTheme();
 
-  /* ===== Theme visibility ===== */
+  /* ===== Setting visibility ===== */
 
-  function updateThemeSettings() {
-    const isWave = THEMES[currentTheme] === "wavestation";
-    document.querySelectorAll(".theme-perlin").forEach(el => el.style.display = isWave ? "none" : "block");
-    document.querySelectorAll(".theme-wave").forEach(el => el.style.display = isWave ? "block" : "none");
+  // data-themes lists the themes a setting applies to. data-when names a setting
+  // that has to be on for it to matter, or off if it starts with "!".
+  function applies(el) {
+    const { themes, when } = el.dataset;
+    if (themes && !themes.split(" ").includes(THEMES[currentTheme])) return false;
+    if (!when) return true;
+    return when[0] === "!" ? !cfg[when.slice(1)] : cfg[when] > 0;
   }
 
-  updateThemeSettings();
+  function updateVisibleSettings() {
+    document.querySelectorAll("[data-themes], [data-when]").forEach((el) => {
+      el.classList.toggle("hidden", !applies(el));
+    });
+  }
 
   /* ===== Settings wiring ===== */
 
@@ -1144,7 +1228,6 @@
     "s-envelope-steep":{ key: "envelopeSteep" },
     "s-min-db":       { key: "minDb" },
     "s-max-db":       { key: "maxDb" },
-    "s-audio-delay":  { key: "audioDelay" },
     "s-wave-flow-strength": { key: "waveFlowStrength" },
     "s-wave-flow-freq":     { key: "waveFlowFreq" },
     "s-wave-flow-speed":    { key: "waveFlowSpeed" },
@@ -1176,12 +1259,8 @@
     slider.addEventListener("input", () => {
       const v = parseFloat(slider.value);
       cfg[key] = v;
-      if (valEl) {
-        if (key === "audioDelay") valEl.textContent = Math.round(v * 1000) + "ms";
-        else if (key === "cameraAngle") valEl.textContent = Math.round(v) + "\u00b0";
-        else if (key === "cameraHoldTime") valEl.textContent = Math.round(v) + "s";
-        else valEl.textContent = v % 1 === 0 ? v : v.toFixed(v < 0.01 ? 4 : v < 1 ? 2 : 1);
-      }
+      if (valEl) valEl.textContent = formatSetting(key, v);
+      updateVisibleSettings();
 
       if (rebuild) {
         clearTimeout(rebuildTimer);
@@ -1206,7 +1285,7 @@
         colorMix: 0, colorDecay: 0.03, colorBase: 0,
         bgBrightness: 0,
         waveFlowStrength: 0, waveFlowFreq: 0.15, waveFlowSpeed: 0.1,
-        audioDelay: 0.10, minDb: -80, maxDb: 0,
+        minDb: -80, maxDb: 0,
       },
     },
     {
@@ -1220,7 +1299,7 @@
         lineSpacing: 1.0, lineOpacity: 0.20, fillOpacity: 0.15,
         colorMix: 0.70, colorDecay: 0.20, colorBase: 0,
         bgBrightness: 0, envelopeSteep: 1.0,
-        audioDelay: 0.10, minDb: -80, maxDb: 0,
+        minDb: -80, maxDb: 0,
         flowPerBand: 20, flowSteps: 30, flowNoiseFreq: 0.03, flowNoiseSpeed: 0.10,
         flowOctaves: 2, flowEdgeFade: 0.20, flowStartDrift: 0.8,
         flowStepSizeLo: 0.02, flowStepSizeHi: 0.03, flowStepSizeReact: 0.50,
@@ -1228,79 +1307,19 @@
       },
     },
     {
-      name: "Pulsar", mode: "wavestation", // stacked white lines hiding each other, seen head-on
+      name: "Nova", mode: "nova",
       settings: {
-        palette: "#ffffff", occlude: 1, edgeFade: 0.38,
-        cameraLock: 1, cameraAngle: 0, orbitRadius: 22, orbitHeight: 15, fov: 36,
-        bands: 48, histW: 220, chartSize: 15, lineSpacing: 1.05, peakHeight: 2.7,
-        smoothPasses: 4, fftSmooth: 0.8, decay: 0.5, fillOpacity: 0,
-      },
-    },
-    {
-      name: "Ocean", mode: "wavestation", // a rolling sheet of water that foams at the crests
-      settings: {
-        palette: "#02182b,#04507a,#0a9fb5,#d8fff6", colorBy: "height", fillStyle: "sheet", occlude: 1,
-        orbitRadius: 19, orbitHeight: 7, orbitSpeed: 0.04, chartSize: 22,
-        bands: 40, peakHeight: 2.6, smoothPasses: 16, fftSmooth: 0.93, decay: 0.9,
-        lineOpacity: 0.75, fillOpacity: 0.4,
-        waveFlowStrength: 1.4, waveFlowFreq: 0.12, waveFlowSpeed: 0.2,
-      },
-    },
-    {
-      name: "Ember", mode: "wavestation", // a ring of fire
-      settings: {
-        palette: "#3a0500,#c21807,#ff6a00,#ffd166,#fff6d8", colorBy: "height", shape: "ring", glow: 1,
-        orbitRadius: 17, orbitHeight: 8, orbitSpeed: 0.12, pulse: 0.12,
-        bands: 28, histW: 300, chartSize: 17, peakHeight: 4.5,
-        smoothPasses: 3, fftSmooth: 0.75, decay: 0.7, lineOpacity: 0.65, fillOpacity: 0.055,
-        waveFlowStrength: 0.45, waveFlowFreq: 0.35, waveFlowSpeed: 0.5,
-      },
-    },
-    {
-      name: "Synthwave", mode: "wavestation", // neon wireframe hills running to a striped sun
-      settings: {
-        palette: "#ff2a9d,#b14cff,#05d9e8,#b14cff,#ff2a9d", fillStyle: "sheet", occlude: 1, grid: 6, sun: 1,
-        cameraLock: 1, cameraAngle: 90, orbitRadius: 13, orbitHeight: 3.2, fov: 62,
-        bands: 30, histW: 180, chartSize: 20, lineSpacing: 1.6, peakHeight: 2.6, edgeFade: 0.14,
-        smoothPasses: 5, fftSmooth: 0.85, decay: 0.8, fillOpacity: 0.12,
-      },
-    },
-    {
-      name: "Aurora", mode: "perlinstation", // tall glowing curtains
-      settings: {
-        palette: "#00ff9c,#1fd6c1,#3b8cff,#b14cff", glow: 1,
-        orbitRadius: 20, orbitHeight: 4, orbitSpeed: 0.04,
-        bands: 24, peakHeight: 7, histW: 200, smoothPasses: 20,
-        fftSmooth: 0.9, decay: 0.92, avgRate: 0.01, floorFactor: 0.85,
-        lineOpacity: 0.1, fillOpacity: 0.035, chartSize: 22,
-        flowPerBand: 12, flowSteps: 60, flowNoiseFreq: 0.045, flowNoiseSpeed: 0.06,
-        flowEdgeFade: 0.35, flowStepSizeLo: 0.14, flowStepSizeHi: 0.2, flowStepSizeReact: 0.1,
-        flowHistWindow: 0.4, flowHistBlend: 0.45, flowHistFade: 0.05, flowSmooth: 4, envelopeSteep: 1.8,
-      },
-    },
-    {
-      name: "Nova", mode: "wavestation", // a star that flares with the music
-      settings: {
-        palette: "#ffd27a,#ff5e8a,#7a5cff,#38d6ff", shape: "sphere", fillStyle: "sheet", occlude: 1,
-        orbitRadius: 21, orbitHeight: 7, orbitSpeed: 0.18, pulse: 0.15,
-        bands: 22, histW: 260, chartSize: 17, peakHeight: 3, grid: 5,
-        smoothPasses: 6, fftSmooth: 0.85, decay: 0.75, lineOpacity: 0.8, fillOpacity: 0.3,
-      },
-    },
-    {
-      name: "Paper", mode: "wavestation", // ink contours on white, via the negative filter
-      settings: {
-        palette: "#ffffff", invert: 1, shape: "ring", occlude: 1,
-        orbitHeight: 15, orbitRadius: 16, orbitSpeed: 0.05,
-        bands: 40, histW: 320, chartSize: 18, peakHeight: 1.8,
-        smoothPasses: 8, fftSmooth: 0.88, decay: 0.7, lineOpacity: 0.85, fillOpacity: 0.03,
+        palette: "#ffd3a1,#f59ab0,#a585f2,#5aa2f7",
+        orbitRadius: 19, orbitHeight: 8, orbitSpeed: 0.05, fov: 40,
+        bands: 36, peakHeight: 1.25, chartSize: 16, histW: 180,
+        smoothPasses: 20, fftSmooth: 0.94, decay: 0.94, avgRate: 0.004, floorFactor: 0.94,
+        lineOpacity: 0.9, fillOpacity: 0.12,
       },
     },
   ];
   let activeTheme = 0; // index into BUILT_IN_THEMES, or -1 while a saved preset is loaded
 
   function formatSetting(key, v) {
-    if (key === "audioDelay") return Math.round(v * 1000) + "ms";
     if (key === "cameraAngle") return Math.round(v) + "\u00b0";
     if (key === "cameraHoldTime") return Math.round(v) + "s";
     return v % 1 === 0 ? v : v.toFixed(v < 0.01 ? 4 : v < 1 ? 2 : 1);
@@ -1325,7 +1344,6 @@
       const el = document.getElementById(id);
       if (el) el.checked = cfg[key] > 0.5;
     });
-    updateCamUI();
   }
 
   // Start from the defaults so nothing leaks in from the previous look
@@ -1333,7 +1351,7 @@
     currentTheme = Math.max(0, THEMES.indexOf(mode));
     Object.assign(cfg, baseCfg, settings);
     syncControls();
-    updateThemeSettings();
+    updateVisibleSettings();
     viz.rebuildCurrentTheme();
   }
 
@@ -1477,14 +1495,7 @@
   }
 
   const camAutoCheck = document.getElementById("s-camera-auto");
-  const camAutoSettings = document.getElementById("cam-auto-settings");
   const camLockCheck = document.getElementById("s-camera-lock");
-  const camLockSettings = document.getElementById("cam-lock-settings");
-
-  function updateCamUI() {
-    if (camAutoSettings) camAutoSettings.style.display = cfg.cameraAuto > 0.5 ? "block" : "none";
-    if (camLockSettings) camLockSettings.style.display = cfg.cameraLock > 0.5 ? "block" : "none";
-  }
 
   if (camAutoCheck) {
     camAutoCheck.addEventListener("change", () => {
@@ -1493,7 +1504,7 @@
         cfg.cameraLock = 0;
         camLockCheck.checked = false;
       }
-      updateCamUI();
+      updateVisibleSettings();
     });
   }
 
@@ -1504,7 +1515,7 @@
         cfg.cameraAuto = 0;
         camAutoCheck.checked = false;
       }
-      updateCamUI();
+      updateVisibleSettings();
     });
   }
 
@@ -1518,9 +1529,9 @@
         return lo + Math.round(Math.random() * steps) * step;
       };
 
-      Object.entries(sliders).forEach(([id, { key, rebuild }]) => {
+      Object.entries(sliders).forEach(([id, { key }]) => {
         const slider = document.getElementById(id);
-        if (!slider) return;
+        if (!slider || slider.closest("[data-themes]:not([data-themes~='" + THEMES[currentTheme] + "'])")) return;
         const lo = parseFloat(slider.min);
         const hi = parseFloat(slider.max);
         const step = parseFloat(slider.step) || 1;
@@ -1528,12 +1539,7 @@
         cfg[key] = v;
         slider.value = v;
         const valEl = document.getElementById("sv-" + id.slice(2));
-        if (valEl) {
-          if (key === "audioDelay") valEl.textContent = Math.round(v * 1000) + "ms";
-          else if (key === "cameraAngle") valEl.textContent = Math.round(v) + "\u00b0";
-          else if (key === "cameraHoldTime") valEl.textContent = Math.round(v) + "s";
-          else valEl.textContent = v % 1 === 0 ? v : v.toFixed(v < 0.01 ? 4 : v < 1 ? 2 : 1);
-        }
+        if (valEl) valEl.textContent = formatSetting(key, v);
       });
 
       cfg.colorBase = Math.random() > 0.5 ? 1 : 0;
@@ -1546,7 +1552,7 @@
       if (camAutoCheck) camAutoCheck.checked = cfg.cameraAuto > 0.5;
       cfg.cameraLock = 0;
       if (camLockCheck) camLockCheck.checked = false;
-      updateCamUI();
+      updateVisibleSettings();
 
       viz.rebuildCurrentTheme();
     });

@@ -68,7 +68,7 @@
               <input type="range" class="setting-slider" id="s-orbit-height" min="1" max="50" step="0.5" value="5" />
               <span class="setting-val" id="sv-orbit-height">5</span>
             </label>
-            <label class="setting-row" title="How fast the camera orbits (radians/sec)">
+            <label data-when="!cameraLock" class="setting-row" title="How fast the camera orbits (radians/sec)">
               <span class="setting-label">Orbit Speed</span>
               <input type="range" class="setting-slider" id="s-orbit-speed" min="0" max="0.5" step="0.005" value="0.15" />
               <span class="setting-val" id="sv-orbit-speed">0.15</span>
@@ -82,7 +82,7 @@
               <span class="setting-label">Auto Camera</span>
               <input type="checkbox" id="s-camera-auto" />
             </label>
-            <div class="cam-auto-settings" id="cam-auto-settings" style="display:none">
+            <div class="cam-auto-settings" data-when="cameraAuto">
               <label class="setting-row" title="Seconds to hold each viewpoint before transitioning to the next">
                 <span class="setting-label">Hold Time</span>
                 <input type="range" class="setting-slider" id="s-camera-hold-time" min="5" max="60" step="1" value="15" />
@@ -98,7 +98,7 @@
               <span class="setting-label">Lock Camera</span>
               <input type="checkbox" id="s-camera-lock" />
             </label>
-            <div class="cam-lock-settings" id="cam-lock-settings" style="display:none">
+            <div class="cam-lock-settings" data-when="cameraLock">
               <label class="setting-row" title="Manual orbit angle in degrees">
                 <span class="setting-label">Orbit Angle</span>
                 <input type="range" class="setting-slider" id="s-camera-angle" min="0" max="360" step="1" value="0" />
@@ -166,7 +166,7 @@
 
           <div class="settings-group">
             <span class="settings-group-label">Appearance</span>
-            <label class="setting-row" title="Multiplier on Z spacing between bands — 0.5 = half spacing, 2 = double">
+            <label data-themes="wavestation perlinstation" class="setting-row" title="Multiplier on Z spacing between bands — 0.5 = half spacing, 2 = double">
               <span class="setting-label">Line Spacing</span>
               <input type="range" class="setting-slider" id="s-line-spacing" min="0.2" max="3" step="0.05" value="1" />
               <span class="setting-val" id="sv-line-spacing">1</span>
@@ -191,12 +191,12 @@
               <input type="range" class="setting-slider" id="s-color-mix" min="0" max="1" step="0.05" value="0" />
               <span class="setting-val" id="sv-color-mix">0</span>
             </label>
-            <label class="setting-row" title="Color decay rate per frame — lower = color lingers longer after peaks">
+            <label data-when="colorMix" class="setting-row" title="Color decay rate per frame — lower = color lingers longer after peaks">
               <span class="setting-label">Color Decay</span>
               <input type="range" class="setting-slider" id="s-color-decay" min="0.005" max="0.5" step="0.005" value="0.03" />
               <span class="setting-val" id="sv-color-decay">0.03</span>
             </label>
-            <label class="setting-row setting-row-check" title="Checked = lines start black, unchecked = lines start white">
+            <label data-when="colorMix" class="setting-row setting-row-check" title="Checked = lines start black, unchecked = lines start white">
               <span class="setting-label">Black Base</span>
               <input type="checkbox" id="s-color-base" />
             </label>
@@ -206,26 +206,26 @@
             </label>
           </div>
 
-          <div class="settings-group theme-wave" style="display:none">
+          <div class="settings-group" data-themes="wavestation">
             <span class="settings-group-label">Ridge Flow</span>
             <label class="setting-row" title="Flow displacement strength (world units) — 0 = straight lines">
               <span class="setting-label">Strength</span>
               <input type="range" class="setting-slider" id="s-wave-flow-strength" min="0" max="3" step="0.05" value="0" />
               <span class="setting-val" id="sv-wave-flow-strength">0</span>
             </label>
-            <label class="setting-row" title="Spatial scale of the flow noise — lower = broad sweeping curves, higher = tighter wiggles">
+            <label data-when="waveFlowStrength" class="setting-row" title="Spatial scale of the flow noise — lower = broad sweeping curves, higher = tighter wiggles">
               <span class="setting-label">Frequency</span>
               <input type="range" class="setting-slider" id="s-wave-flow-freq" min="0.02" max="0.5" step="0.01" value="0.15" />
               <span class="setting-val" id="sv-wave-flow-freq">0.15</span>
             </label>
-            <label class="setting-row" title="Flow noise evolution speed — how fast the displacement pattern drifts">
+            <label data-when="waveFlowStrength" class="setting-row" title="Flow noise evolution speed — how fast the displacement pattern drifts">
               <span class="setting-label">Speed</span>
               <input type="range" class="setting-slider" id="s-wave-flow-speed" min="0" max="0.5" step="0.01" value="0.1" />
               <span class="setting-val" id="sv-wave-flow-speed">0.1</span>
             </label>
           </div>
 
-          <div class="settings-group theme-perlin" style="display:none">
+          <div class="settings-group" data-themes="perlinstation">
             <span class="settings-group-label">Envelope</span>
             <label class="setting-row" title="Envelope power exponent — 1.0 = smooth sine, >1 = sharper peaks, <1 = flatter plateau">
               <span class="setting-label">Steepness</span>
@@ -234,7 +234,7 @@
             </label>
           </div>
 
-          <div class="settings-group theme-perlin" style="display:none">
+          <div class="settings-group" data-themes="perlinstation">
             <span class="settings-group-label">Flow Field</span>
             <label class="setting-row" title="Number of streamlines per frequency band">
               <span class="setting-label">Lines per Band</span>
@@ -283,7 +283,7 @@
             </label>
           </div>
 
-          <div class="settings-group theme-perlin" style="display:none">
+          <div class="settings-group" data-themes="perlinstation">
             <span class="settings-group-label">Step Size <small>(bass → treble)</small></span>
             <label class="setting-row" title="Step size for bass bands at rest (world units per vertex)">
               <span class="setting-label">Lo (Bass)</span>
@@ -311,36 +311,27 @@
             </label>
           </div>
 
-          <div class="settings-group theme-perlin" style="display:none">
+          <div class="settings-group" data-themes="perlinstation">
             <span class="settings-group-label">History Mapping</span>
-            <label class="setting-row" title="Time offset spread between streamlines in a band — higher = peaks ripple across more lines">
-              <span class="setting-label">Stagger</span>
-              <input type="range" class="setting-slider" id="s-flow-stagger" min="0" max="0.8" step="0.05" value="0.4" />
-              <span class="setting-val" id="sv-flow-stagger">0.4</span>
-            </label>
-            <label class="setting-row" title="Portion of history each line reads — lower = compressed recent history, higher = full timeline">
-              <span class="setting-label">History Window</span>
-              <input type="range" class="setting-slider" id="s-flow-hist-window" min="0.1" max="1" step="0.05" value="1" />
-              <span class="setting-val" id="sv-flow-hist-window">1</span>
-            </label>
-            <label class="setting-row" title="History edge fade as fraction of buffer length (0–1) — higher = softer entry/exit">
-              <span class="setting-label">History Fade</span>
-              <input type="range" class="setting-slider" id="s-flow-hist-fade" min="0.02" max="0.3" step="0.01" value="0.08" />
-              <span class="setting-val" id="sv-flow-hist-fade">0.08</span>
-            </label>
             <label class="setting-row" title="0 = smooth noise-driven height, 1 = history-driven peaks — blend between organic flow and temporal recording">
               <span class="setting-label">History Blend</span>
               <input type="range" class="setting-slider" id="s-flow-hist-blend" min="0" max="1" step="0.05" value="0.2" />
               <span class="setting-val" id="sv-flow-hist-blend">0.2</span>
             </label>
-          </div>
-
-          <div class="settings-group">
-            <span class="settings-group-label">Sync</span>
-            <label class="setting-row" title="Audio output delay in seconds — sync audio with visualizer response time">
-              <span class="setting-label">Audio Delay</span>
-              <input type="range" class="setting-slider" id="s-audio-delay" min="0" max="0.3" step="0.005" value="0.10" />
-              <span class="setting-val" id="sv-audio-delay">100ms</span>
+            <label data-when="flowHistBlend" class="setting-row" title="Time offset spread between streamlines in a band — higher = peaks ripple across more lines">
+              <span class="setting-label">Stagger</span>
+              <input type="range" class="setting-slider" id="s-flow-stagger" min="0" max="0.8" step="0.05" value="0.4" />
+              <span class="setting-val" id="sv-flow-stagger">0.4</span>
+            </label>
+            <label data-when="flowHistBlend" class="setting-row" title="Portion of history each line reads — lower = compressed recent history, higher = full timeline">
+              <span class="setting-label">History Window</span>
+              <input type="range" class="setting-slider" id="s-flow-hist-window" min="0.1" max="1" step="0.05" value="1" />
+              <span class="setting-val" id="sv-flow-hist-window">1</span>
+            </label>
+            <label data-when="flowHistBlend" class="setting-row" title="History edge fade as fraction of buffer length (0–1) — higher = softer entry/exit">
+              <span class="setting-label">History Fade</span>
+              <input type="range" class="setting-slider" id="s-flow-hist-fade" min="0.02" max="0.3" step="0.01" value="0.08" />
+              <span class="setting-val" id="sv-flow-hist-fade">0.08</span>
             </label>
           </div>
 
